@@ -19,11 +19,11 @@
 
 use std::sync::Arc;
 
-use super::peak_reservation::PeakTrackedReservation;
+use super::peak_mem_used_gauge;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryConsumer;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::StreamExt;
 
@@ -106,7 +106,7 @@ use crate::{InputOrderMode, SendableRecordBatchStream, metrics};
 ///   remaining states, performs a sort-preserving merge of all runs, and feeds the
 ///   merged input into a fully ordered final aggregate stream.
 pub(crate) struct OrderedPartialAggregateStream {
-    reservation: PeakTrackedReservation,
+    reservation: MemoryReservation,
     context: OrderedPartialAggregateContext,
     stage: ExecutionStage,
 }
@@ -171,7 +171,7 @@ impl OrderedPartialAggregateStream {
                 ))
                 .register(context.memory_pool());
         let reservation =
-            PeakTrackedReservation::new(reservation, &agg.metrics, partition);
+            reservation.with_peak_gauge(peak_mem_used_gauge(agg, partition));
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(table.memory_size())?;
@@ -306,7 +306,7 @@ impl Aggregating {
     async fn handle_stage(
         mut self,
         context: &OrderedPartialAggregateContext,
-        reservation: &PeakTrackedReservation,
+        reservation: &MemoryReservation,
     ) -> Result<Option<ExecutionStage>> {
         let elapsed_compute = context.baseline_metrics.elapsed_compute();
 
@@ -371,7 +371,7 @@ impl Outputting {
     async fn handle_stage(
         self,
         context: &OrderedPartialAggregateContext,
-        reservation: &PeakTrackedReservation,
+        reservation: &MemoryReservation,
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<Option<ExecutionStage>> {
         let Self { mut batch, resume } = self;

@@ -19,6 +19,7 @@
 //! help with allocation accounting.
 
 use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_physical_expr_common::metrics::Gauge;
 use std::any::Any;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
@@ -353,6 +354,7 @@ impl MemoryConsumer {
                 consumer: self,
             }),
             size: atomic::AtomicUsize::new(0),
+            peak: None,
         }
     }
 }
@@ -382,12 +384,38 @@ impl Drop for SharedRegistration {
 pub struct MemoryReservation {
     registration: Arc<SharedRegistration>,
     size: atomic::AtomicUsize,
+    /// Optional metric that records the largest size this reservation reaches.
+    peak: Option<Gauge>,
 }
 
 impl MemoryReservation {
     /// Returns the size of this reservation in bytes
     pub fn size(&self) -> usize {
         self.size.load(atomic::Ordering::Relaxed)
+    }
+
+    /// Records the largest size this reservation reaches in `gauge`, for
+    /// example an operator's `peak_mem_used` metric.
+    ///
+    /// The gauge is updated whenever the reservation grows. Reservations
+    /// created from this one ([`Self::split`], [`Self::new_empty`],
+    /// [`Self::take`]) do not inherit the gauge; attach it explicitly with
+    /// [`Self::peak_gauge`] if they should report into the same metric.
+    pub fn with_peak_gauge(mut self, gauge: Gauge) -> Self {
+        gauge.set_max(self.size());
+        self.peak = Some(gauge);
+        self
+    }
+
+    /// The gauge attached with [`Self::with_peak_gauge`], if any.
+    pub fn peak_gauge(&self) -> Option<&Gauge> {
+        self.peak.as_ref()
+    }
+
+    fn record_peak(&self, size: usize) {
+        if let Some(peak) = &self.peak {
+            peak.set_max(size);
+        }
     }
 
     /// Returns [MemoryConsumer] for this [MemoryReservation]
@@ -471,7 +499,8 @@ impl MemoryReservation {
     /// Increase the size of this reservation by `capacity` bytes
     pub fn grow(&self, capacity: usize) {
         self.registration.pool.grow(self, capacity);
-        self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        let prev = self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        self.record_peak(prev + capacity);
     }
 
     /// Try to increase the size of this reservation by `capacity`
@@ -479,7 +508,8 @@ impl MemoryReservation {
     /// in the pool.
     pub fn try_grow(&self, capacity: usize) -> Result<()> {
         self.registration.pool.try_grow(self, capacity)?;
-        self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        let prev = self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        self.record_peak(prev + capacity);
         Ok(())
     }
 
@@ -504,6 +534,7 @@ impl MemoryReservation {
         Self {
             size: atomic::AtomicUsize::new(capacity),
             registration: Arc::clone(&self.registration),
+            peak: None,
         }
     }
 
@@ -512,6 +543,7 @@ impl MemoryReservation {
         Self {
             size: atomic::AtomicUsize::new(0),
             registration: Arc::clone(&self.registration),
+            peak: None,
         }
     }
 
@@ -531,6 +563,63 @@ impl Drop for MemoryReservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_peak_gauge_records_largest_size() {
+        let pool = Arc::new(GreedyMemoryPool::new(1000)) as _;
+        let peak = Gauge::new();
+        let r = MemoryConsumer::new("r")
+            .register(&pool)
+            .with_peak_gauge(peak.clone());
+        assert_eq!(peak.value(), 0);
+
+        r.try_grow(100).unwrap();
+        r.try_resize(400).unwrap();
+        r.grow(50);
+        assert_eq!(peak.value(), 450);
+
+        // Shrinking and freeing keep the peak.
+        r.try_resize(50).unwrap();
+        r.free();
+        assert_eq!(peak.value(), 450);
+        r.try_grow(300).unwrap();
+        assert_eq!(peak.value(), 450);
+    }
+
+    #[test]
+    fn test_peak_gauge_ignores_failed_grow() {
+        let pool = Arc::new(GreedyMemoryPool::new(100)) as _;
+        let peak = Gauge::new();
+        let r = MemoryConsumer::new("r")
+            .register(&pool)
+            .with_peak_gauge(peak.clone());
+        r.try_grow(60).unwrap();
+        r.try_grow(60).unwrap_err();
+        r.try_resize(200).unwrap_err();
+        assert_eq!(peak.value(), 60);
+    }
+
+    #[test]
+    fn test_peak_gauge_not_inherited_by_siblings() {
+        let pool = Arc::new(GreedyMemoryPool::new(1000)) as _;
+        let peak = Gauge::new();
+        let r = MemoryConsumer::new("r")
+            .register(&pool)
+            .with_peak_gauge(peak.clone());
+        r.try_grow(10).unwrap();
+
+        let sibling = r.new_empty();
+        assert!(sibling.peak_gauge().is_none());
+        sibling.try_grow(500).unwrap();
+        assert_eq!(peak.value(), 10);
+        drop(sibling);
+
+        let shared = r
+            .new_empty()
+            .with_peak_gauge(r.peak_gauge().unwrap().clone());
+        shared.try_grow(700).unwrap();
+        assert_eq!(peak.value(), 700);
+    }
 
     #[test]
     fn test_id_uniqueness() {

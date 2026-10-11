@@ -19,11 +19,11 @@
 
 use std::sync::Arc;
 
-use super::peak_reservation::PeakTrackedReservation;
+use super::peak_mem_used_gauge;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
-use datafusion_execution::memory_pool::MemoryConsumer;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::{Stream, StreamExt};
 
@@ -85,7 +85,7 @@ pub(crate) struct PartialReduceHashAggregateStream {
     baseline_metrics: BaselineMetrics,
 
     /// Memory reservation for group keys and accumulators.
-    reservation: PeakTrackedReservation,
+    reservation: MemoryReservation,
 
     /// Number of times accumulated states were emitted due to memory pressure.
     early_emit_count: Count,
@@ -137,7 +137,7 @@ impl PartialReduceHashAggregateStream {
                 .with_can_spill(true)
                 .register(context.memory_pool());
         let reservation =
-            PeakTrackedReservation::new(reservation, &agg.metrics, partition);
+            reservation.with_peak_gauge(peak_mem_used_gauge(agg, partition));
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         reservation.try_grow(hash_table.memory_size())?;

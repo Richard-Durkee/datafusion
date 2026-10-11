@@ -19,11 +19,11 @@
 
 use std::sync::Arc;
 
-use super::peak_reservation::PeakTrackedReservation;
+use super::{peak_mem_used_gauge, replay_reservation};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryConsumer;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::StreamExt;
 
@@ -57,7 +57,7 @@ use crate::{InputOrderMode, SendableRecordBatchStream};
 /// - After input ends, merge the sorted runs and replay them through a fully
 ///   ordered final aggregate stream.
 pub(crate) struct OrderedFinalAggregateStream {
-    reservation: PeakTrackedReservation,
+    reservation: MemoryReservation,
     context: OrderedFinalAggregateContext,
     stage: ExecutionStage,
 }
@@ -126,7 +126,7 @@ impl OrderedFinalAggregateStream {
                 .with_can_spill(true)
                 .register(context.memory_pool());
         let reservation =
-            PeakTrackedReservation::new(reservation, &agg.metrics, partition);
+            reservation.with_peak_gauge(peak_mem_used_gauge(agg, partition));
         Self::new_with_input_and_metrics(
             agg,
             context,
@@ -156,7 +156,7 @@ impl OrderedFinalAggregateStream {
         baseline_metrics: BaselineMetrics,
         metrics: OrderedAggregateTableMetrics,
         spill_metrics: Option<SpillMetrics>,
-        reservation: PeakTrackedReservation,
+        reservation: MemoryReservation,
     ) -> Result<Self> {
         debug_assert!(matches!(
             agg.mode,
@@ -327,7 +327,7 @@ impl Aggregating {
     async fn handle_stage(
         mut self,
         context: &OrderedFinalAggregateContext,
-        reservation: &PeakTrackedReservation,
+        reservation: &MemoryReservation,
     ) -> Result<Option<ExecutionStage>> {
         let elapsed_compute = context.baseline_metrics.elapsed_compute();
 
@@ -384,7 +384,7 @@ impl Aggregating {
             let stream = (*spill_context).into_replay_stream(
                 &context.baseline_metrics.intermediate(),
                 metrics,
-                reservation.new_empty_tracked(),
+                replay_reservation(reservation),
             )?;
             timer.done();
             return Ok(Some(ExecutionStage::MergingSpills(stream)));
@@ -410,7 +410,7 @@ impl Outputting {
     async fn handle_stage(
         self,
         context: &OrderedFinalAggregateContext,
-        reservation: &PeakTrackedReservation,
+        reservation: &MemoryReservation,
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<Option<ExecutionStage>> {
         let Self { mut batch, resume } = self;

@@ -169,7 +169,7 @@ use crate::filter_pushdown::{
     ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
     FilterPushdownPropagation,
 };
-use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use crate::metrics::{ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet};
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions, validate_child_count};
 use crate::{
@@ -177,6 +177,7 @@ use crate::{
     InputOrderMode, Partitioning, SendableRecordBatchStream, Statistics,
 };
 use datafusion_common::config::ConfigOptions;
+use datafusion_execution::memory_pool::MemoryReservation;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 
@@ -222,7 +223,6 @@ mod ordered_final_stream;
 mod ordered_partial_stream;
 mod ordered_single_stream;
 mod partial_reduce_stream;
-mod peak_reservation;
 mod single_stream;
 mod skip_partial;
 mod spill;
@@ -3699,6 +3699,23 @@ pub fn evaluate_group_by(
             Ok(group_values)
         })
         .collect()
+}
+
+/// Registers the `peak_mem_used` metric for `partition` of `agg`, to attach to
+/// the stream's reservation with [`MemoryReservation::with_peak_gauge`].
+fn peak_mem_used_gauge(agg: &AggregateExec, partition: usize) -> Gauge {
+    MetricBuilder::new(&agg.metrics).peak_memory_usage("peak_mem_used", partition)
+}
+
+/// An empty sibling of `reservation` for the stream that replays spilled data.
+/// It reports into the same `peak_mem_used` gauge, so the operator keeps one
+/// peak across both phases instead of registering the metric twice.
+fn replay_reservation(reservation: &MemoryReservation) -> MemoryReservation {
+    let sibling = reservation.new_empty();
+    match reservation.peak_gauge() {
+        Some(gauge) => sibling.with_peak_gauge(gauge.clone()),
+        None => sibling,
+    }
 }
 
 #[cfg(test)]
