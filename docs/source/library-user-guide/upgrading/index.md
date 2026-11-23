@@ -657,6 +657,22 @@ counts, so DataFusion now reads a missing count as zero for files whose
 return for these files without rewriting them. Files from other writers keep
 the 56.0.0 behavior.
 
+### `OR` operands in filters may evaluate in a different order
+
+The optimizer now moves the cheap operands of an `OR` in a filter before the
+expensive ones, as it already does for `AND` ([#22343]). A query that relied on
+the written order of an `OR` to avoid an error may now fail. Use `CASE` to force
+the order:
+
+```sql
+-- Before
+SELECT * FROM t WHERE s ~ '[^0-9]' OR CAST(s AS INT) > 0;
+-- After
+SELECT * FROM t WHERE CASE WHEN s ~ '[^0-9]' THEN true ELSE CAST(s AS INT) > 0 END;
+```
+
+[#22343]: https://github.com/apache/datafusion/pull/22343
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:

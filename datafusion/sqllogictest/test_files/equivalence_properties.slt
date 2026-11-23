@@ -473,7 +473,7 @@ GROUP BY 1;
 physical_plan
 01)ProjectionExec: expr=[__datafusion_extracted_2@0 as mark_join.s[k]]
 02)--AggregateExec: mode=SinglePartitioned, gby=[__datafusion_extracted_2@0 as __datafusion_extracted_2], aggr=[]
-03)----FilterExec: __datafusion_extracted_3@1 = a OR mark@0, projection=[__datafusion_extracted_2@2]
+03)----FilterExec: mark@0 OR __datafusion_extracted_3@1 = a, projection=[__datafusion_extracted_2@2]
 04)------ProjectionExec: expr=[mark@0 as mark, get_field(s@1, k) as __datafusion_extracted_3, get_field(s@1, k) as __datafusion_extracted_2]
 05)--------HashJoinExec: mode=Partitioned, join_type=LeftMark, on=[(__datafusion_extracted_4@0, mark_join.s[k]@0)], projection=[mark@2, s@1]
 06)----------RepartitionExec: partitioning=Hash([__datafusion_extracted_4@0], 2), input_partitions=2
