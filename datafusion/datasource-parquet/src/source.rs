@@ -42,8 +42,8 @@ use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::rewrite::{
     expr_references_scalar_udf, rewrite_file_row_index_projection,
 };
-use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
+use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 #[cfg(feature = "proto")]
 use datafusion_physical_expr_common::sort_expr::{
     optional_ordering_try_from_proto, sort_exprs_try_to_proto,
@@ -904,11 +904,26 @@ impl FileSource for ParquetSource {
                 PushedDown::No => None,
             })
             .collect_vec();
-        let predicate = match source.predicate {
-            Some(predicate) => {
-                conjunction(std::iter::once(predicate).chain(allowed_filters))
+        // Re-running the optimizer pushes the same filters again. Volatile
+        // filters are kept, since two copies are independent draws.
+        let mut existing: Vec<Arc<dyn PhysicalExpr>> = source
+            .predicate
+            .as_ref()
+            .map(|p| split_conjunction(p).into_iter().map(Arc::clone).collect())
+            .unwrap_or_default();
+        let mut new_filters = Vec::with_capacity(allowed_filters.len());
+        for filter in allowed_filters {
+            if is_volatile(&filter)
+                || !existing.iter().any(|e| e.as_ref() == filter.as_ref())
+            {
+                existing.push(Arc::clone(&filter));
+                new_filters.push(filter);
             }
-            None => conjunction(allowed_filters),
+        }
+        let predicate = match source.predicate {
+            Some(predicate) if new_filters.is_empty() => predicate,
+            Some(predicate) => conjunction(std::iter::once(predicate).chain(new_filters)),
+            None => conjunction(new_filters),
         };
         source.predicate = Some(predicate);
         source = source.with_pushdown_filters(pushdown_filters);
@@ -2465,5 +2480,49 @@ mod tests {
             "file_row_index() rewrites to a virtual column and must not be \
              pushed down"
         );
+    }
+
+    #[test]
+    fn test_try_pushdown_filters_skips_filters_already_in_predicate() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_datasource::TableSchema;
+        use datafusion_expr::{col, lit as logical_lit};
+        use datafusion_physical_expr::planner::logical2physical;
+
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let source = ParquetSource::new(TableSchema::builder(file_schema).build());
+        let schema = source.table_schema.table_schema();
+        let a = logical2physical(&col("a").eq(logical_lit(1i64)), schema);
+        let b = logical2physical(&col("b").gt(logical_lit(2i64)), schema);
+        let config = ConfigOptions::default();
+
+        let push = |source: &dyn FileSource, filters: Vec<Arc<dyn PhysicalExpr>>| {
+            let n = filters.len();
+            let propagation = source.try_pushdown_filters(filters, &config).unwrap();
+            // Duplicates are reported the same as any other filter.
+            assert_eq!(propagation.filters.len(), n);
+            propagation
+                .updated_node
+                .expect("filters should update the source")
+        };
+        let once = push(&source, vec![Arc::clone(&a), Arc::clone(&a)]);
+        let twice = push(once.as_ref(), vec![Arc::clone(&a), Arc::clone(&b)]);
+        let thrice = push(twice.as_ref(), vec![Arc::clone(&b), Arc::clone(&a)]);
+
+        let predicate = thrice.filter().unwrap();
+        assert_eq!(fmt_sql(predicate.as_ref()).to_string(), "a = 1 AND b > 2");
+
+        // Each copy of a volatile filter is its own draw, so both stay.
+        let r = logical2physical(
+            &datafusion_functions::math::expr_fn::random().lt(logical_lit(0.5)),
+            schema,
+        );
+        let once = push(&source, vec![Arc::clone(&r)]);
+        let twice = push(once.as_ref(), vec![Arc::clone(&r)]);
+        assert_eq!(split_conjunction(&twice.filter().unwrap()).len(), 2);
     }
 }
