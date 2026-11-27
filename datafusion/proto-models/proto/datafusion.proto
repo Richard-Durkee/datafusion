@@ -1879,3 +1879,110 @@ message PhysicalScalarSubqueryExprNode {
   // Serialized separately from data_type to keep older wire formats valid.
   map<string, string> metadata = 4;
 }
+
+// The runtime metrics of one operator, as a `MetricsSet`.
+//
+// DataFusion doesn't send metrics anywhere itself. Distributed engines send
+// each task's metrics from the worker that ran it to a coordinator, and use
+// this message so that every metric arrives as the same kind of value, with
+// its labels, partition, type and category.
+message MetricsSetNode {
+  repeated MetricNode metrics = 1;
+}
+
+message MetricNode {
+  MetricValueNode value = 1;
+  optional uint64 partition = 2;
+  repeated MetricLabel labels = 3;
+  MetricTypeNode metric_type = 4;
+  optional MetricCategoryNode metric_category = 5;
+}
+
+message MetricLabel {
+  string name = 1;
+  string value = 2;
+}
+
+// Unspecified reads as `MetricType::Dev`, the type a `Metric` gets by default.
+enum MetricTypeNode {
+  METRIC_TYPE_UNSPECIFIED = 0;
+  METRIC_TYPE_DEV = 1;
+  METRIC_TYPE_SUMMARY = 2;
+}
+
+enum MetricCategoryNode {
+  METRIC_CATEGORY_UNSPECIFIED = 0;
+  METRIC_CATEGORY_ROWS = 1;
+  METRIC_CATEGORY_BYTES = 2;
+  METRIC_CATEGORY_TIMING = 3;
+  METRIC_CATEGORY_UNCATEGORIZED = 4;
+}
+
+message MetricValueNode {
+  oneof value {
+    uint64 output_rows = 1;
+    // Nanoseconds.
+    uint64 elapsed_compute = 2;
+    uint64 spill_count = 3;
+    uint64 spilled_bytes = 4;
+    uint64 output_bytes = 5;
+    uint64 output_batches = 6;
+    uint64 spilled_rows = 7;
+    uint64 current_memory_usage = 8;
+    NamedMetricValue count = 9;
+    NamedMetricValue gauge = 10;
+    NamedMetricValue peak_memory_usage = 11;
+    // Nanoseconds.
+    NamedMetricValue time = 12;
+    MetricTimestamp start_timestamp = 13;
+    MetricTimestamp end_timestamp = 14;
+    PruningMetricValue pruning = 15;
+    RatioMetricValue ratio = 16;
+    CustomMetricValueNode custom = 17;
+  }
+}
+
+message NamedMetricValue {
+  string name = 1;
+  uint64 value = 2;
+}
+
+message MetricTimestamp {
+  // Nanoseconds since the Unix epoch, or unset if the time wasn't recorded.
+  optional int64 nanos = 1;
+}
+
+message PruningMetricValue {
+  string name = 1;
+  uint64 pruned = 2;
+  uint64 matched = 3;
+  uint64 fully_matched = 4;
+}
+
+// Unspecified reads as `RatioMergeStrategy::AddPartAddTotal`, the default.
+enum RatioMergeStrategyNode {
+  RATIO_MERGE_STRATEGY_UNSPECIFIED = 0;
+  RATIO_MERGE_STRATEGY_ADD_PART_ADD_TOTAL = 1;
+  RATIO_MERGE_STRATEGY_ADD_PART_SET_TOTAL = 2;
+  RATIO_MERGE_STRATEGY_SET_PART_ADD_TOTAL = 3;
+}
+
+message RatioMetricValue {
+  string name = 1;
+  uint64 part = 2;
+  uint64 total = 3;
+  RatioMergeStrategyNode merge_strategy = 4;
+  bool display_raw_values = 5;
+}
+
+// A `CustomMetricValue`. `type_name` and `payload` are set when the value
+// encodes itself, and the receiver rebuilds it with the decoder registered
+// under `type_name`. `display` and `as_usize` are always set, so a receiver
+// without that decoder can still show the value.
+message CustomMetricValueNode {
+  string name = 1;
+  optional string type_name = 2;
+  bytes payload = 3;
+  string display = 4;
+  uint64 as_usize = 5;
+}

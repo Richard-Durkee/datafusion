@@ -31,7 +31,7 @@ name = "datafusion_physical_expr_common"
 default = []
 # Enables the `PhysicalExpr::to_proto` hook used by `datafusion-proto`.
 # Off by default so crates that never serialize plans pay nothing.
-proto = ["dep:datafusion-proto-models"]
+proto = ["dep:datafusion-proto-models", "dep:log"]
 # Test-only: makes every value hash to the same bucket, so that code paths
 # which only run on a hash collision are reachable in tests.
 force_hash_collisions = ["datafusion-common/force_hash_collisions"]
@@ -45,12 +45,14 @@ datafusion-proto-models = { workspace = true, optional = true }
 hashbrown = { workspace = true }
 indexmap = { workspace = true }
 itertools = { workspace = true }
+log = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 pin-project = { workspace = true }
 regex = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+prost = { workspace = true }
 rand = { workspace = true }
 
 [[bench]]

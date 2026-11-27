@@ -113,10 +113,8 @@ type CustomMetricDecoder =
 /// Rebuilds an encoded custom metric with the decoder registered for its
 /// type, or returns `None` if no decoder is registered under its name.
 ///
-/// Unlike the plan and expression decoders, which `datafusion-proto` calls,
-/// this is public API: DataFusion doesn't serialize metrics itself, so the
-/// engine that sends them calls it. On `None` the engine decides what to
-/// show, for example the value's rendered text.
+/// [`MetricsSet::from_proto`](super::MetricsSet::from_proto) calls it for
+/// each custom value it receives.
 pub fn decode_custom_metric(
     registry: &ProtoDecoderRegistry,
     encoded: &EncodedCustomMetric,

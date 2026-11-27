@@ -5699,6 +5699,175 @@ impl<'de> serde::Deserialize<'de> for CubeNode {
         deserializer.deserialize_struct("datafusion.CubeNode", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for CustomMetricValueNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.type_name.is_some() {
+            len += 1;
+        }
+        if !self.payload.is_empty() {
+            len += 1;
+        }
+        if !self.display.is_empty() {
+            len += 1;
+        }
+        if self.as_usize != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.CustomMetricValueNode", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if let Some(v) = self.type_name.as_ref() {
+            struct_ser.serialize_field("typeName", v)?;
+        }
+        if !self.payload.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("payload", pbjson::private::base64::encode(&self.payload).as_str())?;
+        }
+        if !self.display.is_empty() {
+            struct_ser.serialize_field("display", &self.display)?;
+        }
+        if self.as_usize != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("asUsize", ToString::to_string(&self.as_usize).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for CustomMetricValueNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "type_name",
+            "typeName",
+            "payload",
+            "display",
+            "as_usize",
+            "asUsize",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            TypeName,
+            Payload,
+            Display,
+            AsUsize,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "typeName" | "type_name" => Ok(GeneratedField::TypeName),
+                            "payload" => Ok(GeneratedField::Payload),
+                            "display" => Ok(GeneratedField::Display),
+                            "asUsize" | "as_usize" => Ok(GeneratedField::AsUsize),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = CustomMetricValueNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.CustomMetricValueNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CustomMetricValueNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut type_name__ = None;
+                let mut payload__ = None;
+                let mut display__ = None;
+                let mut as_usize__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::TypeName => {
+                            if type_name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("typeName"));
+                            }
+                            type_name__ = map_.next_value()?;
+                        }
+                        GeneratedField::Payload => {
+                            if payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("payload"));
+                            }
+                            payload__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Display => {
+                            if display__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("display"));
+                            }
+                            display__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::AsUsize => {
+                            if as_usize__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("asUsize"));
+                            }
+                            as_usize__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(CustomMetricValueNode {
+                    name: name__.unwrap_or_default(),
+                    type_name: type_name__,
+                    payload: payload__.unwrap_or_default(),
+                    display: display__.unwrap_or_default(),
+                    as_usize: as_usize__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.CustomMetricValueNode", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for CustomTableScanNode {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -16230,6 +16399,1058 @@ impl<'de> serde::Deserialize<'de> for MergeUpdateAction {
         deserializer.deserialize_struct("datafusion.MergeUpdateAction", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for MetricCategoryNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::MetricCategoryUnspecified => "METRIC_CATEGORY_UNSPECIFIED",
+            Self::MetricCategoryRows => "METRIC_CATEGORY_ROWS",
+            Self::MetricCategoryBytes => "METRIC_CATEGORY_BYTES",
+            Self::MetricCategoryTiming => "METRIC_CATEGORY_TIMING",
+            Self::MetricCategoryUncategorized => "METRIC_CATEGORY_UNCATEGORIZED",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for MetricCategoryNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "METRIC_CATEGORY_UNSPECIFIED",
+            "METRIC_CATEGORY_ROWS",
+            "METRIC_CATEGORY_BYTES",
+            "METRIC_CATEGORY_TIMING",
+            "METRIC_CATEGORY_UNCATEGORIZED",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl serde::de::Visitor<'_> for GeneratedVisitor {
+            type Value = MetricCategoryNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "METRIC_CATEGORY_UNSPECIFIED" => Ok(MetricCategoryNode::MetricCategoryUnspecified),
+                    "METRIC_CATEGORY_ROWS" => Ok(MetricCategoryNode::MetricCategoryRows),
+                    "METRIC_CATEGORY_BYTES" => Ok(MetricCategoryNode::MetricCategoryBytes),
+                    "METRIC_CATEGORY_TIMING" => Ok(MetricCategoryNode::MetricCategoryTiming),
+                    "METRIC_CATEGORY_UNCATEGORIZED" => Ok(MetricCategoryNode::MetricCategoryUncategorized),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MetricLabel {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if !self.value.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MetricLabel", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if !self.value.is_empty() {
+            struct_ser.serialize_field("value", &self.value)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MetricLabel {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "value",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Value,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "value" => Ok(GeneratedField::Value),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MetricLabel;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MetricLabel")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MetricLabel, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut value__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Value => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("value"));
+                            }
+                            value__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(MetricLabel {
+                    name: name__.unwrap_or_default(),
+                    value: value__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MetricLabel", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MetricNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.value.is_some() {
+            len += 1;
+        }
+        if self.partition.is_some() {
+            len += 1;
+        }
+        if !self.labels.is_empty() {
+            len += 1;
+        }
+        if self.metric_type != 0 {
+            len += 1;
+        }
+        if self.metric_category.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MetricNode", len)?;
+        if let Some(v) = self.value.as_ref() {
+            struct_ser.serialize_field("value", v)?;
+        }
+        if let Some(v) = self.partition.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("partition", ToString::to_string(&v).as_str())?;
+        }
+        if !self.labels.is_empty() {
+            struct_ser.serialize_field("labels", &self.labels)?;
+        }
+        if self.metric_type != 0 {
+            let v = MetricTypeNode::try_from(self.metric_type)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.metric_type)))?;
+            struct_ser.serialize_field("metricType", &v)?;
+        }
+        if let Some(v) = self.metric_category.as_ref() {
+            let v = MetricCategoryNode::try_from(*v)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", *v)))?;
+            struct_ser.serialize_field("metricCategory", &v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MetricNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "value",
+            "partition",
+            "labels",
+            "metric_type",
+            "metricType",
+            "metric_category",
+            "metricCategory",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Value,
+            Partition,
+            Labels,
+            MetricType,
+            MetricCategory,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "value" => Ok(GeneratedField::Value),
+                            "partition" => Ok(GeneratedField::Partition),
+                            "labels" => Ok(GeneratedField::Labels),
+                            "metricType" | "metric_type" => Ok(GeneratedField::MetricType),
+                            "metricCategory" | "metric_category" => Ok(GeneratedField::MetricCategory),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MetricNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MetricNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MetricNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut value__ = None;
+                let mut partition__ = None;
+                let mut labels__ = None;
+                let mut metric_type__ = None;
+                let mut metric_category__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Value => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("value"));
+                            }
+                            value__ = map_.next_value()?;
+                        }
+                        GeneratedField::Partition => {
+                            if partition__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("partition"));
+                            }
+                            partition__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::Labels => {
+                            if labels__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("labels"));
+                            }
+                            labels__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::MetricType => {
+                            if metric_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("metricType"));
+                            }
+                            metric_type__ = Some(map_.next_value::<MetricTypeNode>()? as i32);
+                        }
+                        GeneratedField::MetricCategory => {
+                            if metric_category__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("metricCategory"));
+                            }
+                            metric_category__ = map_.next_value::<::std::option::Option<MetricCategoryNode>>()?.map(|x| x as i32);
+                        }
+                    }
+                }
+                Ok(MetricNode {
+                    value: value__,
+                    partition: partition__,
+                    labels: labels__.unwrap_or_default(),
+                    metric_type: metric_type__.unwrap_or_default(),
+                    metric_category: metric_category__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MetricNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MetricTimestamp {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.nanos.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MetricTimestamp", len)?;
+        if let Some(v) = self.nanos.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("nanos", ToString::to_string(&v).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MetricTimestamp {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "nanos",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Nanos,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "nanos" => Ok(GeneratedField::Nanos),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MetricTimestamp;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MetricTimestamp")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MetricTimestamp, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut nanos__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Nanos => {
+                            if nanos__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("nanos"));
+                            }
+                            nanos__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(MetricTimestamp {
+                    nanos: nanos__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MetricTimestamp", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MetricTypeNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::MetricTypeUnspecified => "METRIC_TYPE_UNSPECIFIED",
+            Self::MetricTypeDev => "METRIC_TYPE_DEV",
+            Self::MetricTypeSummary => "METRIC_TYPE_SUMMARY",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for MetricTypeNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "METRIC_TYPE_UNSPECIFIED",
+            "METRIC_TYPE_DEV",
+            "METRIC_TYPE_SUMMARY",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl serde::de::Visitor<'_> for GeneratedVisitor {
+            type Value = MetricTypeNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "METRIC_TYPE_UNSPECIFIED" => Ok(MetricTypeNode::MetricTypeUnspecified),
+                    "METRIC_TYPE_DEV" => Ok(MetricTypeNode::MetricTypeDev),
+                    "METRIC_TYPE_SUMMARY" => Ok(MetricTypeNode::MetricTypeSummary),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MetricValueNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.value.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MetricValueNode", len)?;
+        if let Some(v) = self.value.as_ref() {
+            match v {
+                metric_value_node::Value::OutputRows(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("outputRows", ToString::to_string(&v).as_str())?;
+                }
+                metric_value_node::Value::ElapsedCompute(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("elapsedCompute", ToString::to_string(&v).as_str())?;
+                }
+                metric_value_node::Value::SpillCount(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("spillCount", ToString::to_string(&v).as_str())?;
+                }
+                metric_value_node::Value::SpilledBytes(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("spilledBytes", ToString::to_string(&v).as_str())?;
+                }
+                metric_value_node::Value::OutputBytes(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("outputBytes", ToString::to_string(&v).as_str())?;
+                }
+                metric_value_node::Value::OutputBatches(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("outputBatches", ToString::to_string(&v).as_str())?;
+                }
+                metric_value_node::Value::SpilledRows(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("spilledRows", ToString::to_string(&v).as_str())?;
+                }
+                metric_value_node::Value::CurrentMemoryUsage(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("currentMemoryUsage", ToString::to_string(&v).as_str())?;
+                }
+                metric_value_node::Value::Count(v) => {
+                    struct_ser.serialize_field("count", v)?;
+                }
+                metric_value_node::Value::Gauge(v) => {
+                    struct_ser.serialize_field("gauge", v)?;
+                }
+                metric_value_node::Value::PeakMemoryUsage(v) => {
+                    struct_ser.serialize_field("peakMemoryUsage", v)?;
+                }
+                metric_value_node::Value::Time(v) => {
+                    struct_ser.serialize_field("time", v)?;
+                }
+                metric_value_node::Value::StartTimestamp(v) => {
+                    struct_ser.serialize_field("startTimestamp", v)?;
+                }
+                metric_value_node::Value::EndTimestamp(v) => {
+                    struct_ser.serialize_field("endTimestamp", v)?;
+                }
+                metric_value_node::Value::Pruning(v) => {
+                    struct_ser.serialize_field("pruning", v)?;
+                }
+                metric_value_node::Value::Ratio(v) => {
+                    struct_ser.serialize_field("ratio", v)?;
+                }
+                metric_value_node::Value::Custom(v) => {
+                    struct_ser.serialize_field("custom", v)?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MetricValueNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "output_rows",
+            "outputRows",
+            "elapsed_compute",
+            "elapsedCompute",
+            "spill_count",
+            "spillCount",
+            "spilled_bytes",
+            "spilledBytes",
+            "output_bytes",
+            "outputBytes",
+            "output_batches",
+            "outputBatches",
+            "spilled_rows",
+            "spilledRows",
+            "current_memory_usage",
+            "currentMemoryUsage",
+            "count",
+            "gauge",
+            "peak_memory_usage",
+            "peakMemoryUsage",
+            "time",
+            "start_timestamp",
+            "startTimestamp",
+            "end_timestamp",
+            "endTimestamp",
+            "pruning",
+            "ratio",
+            "custom",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            OutputRows,
+            ElapsedCompute,
+            SpillCount,
+            SpilledBytes,
+            OutputBytes,
+            OutputBatches,
+            SpilledRows,
+            CurrentMemoryUsage,
+            Count,
+            Gauge,
+            PeakMemoryUsage,
+            Time,
+            StartTimestamp,
+            EndTimestamp,
+            Pruning,
+            Ratio,
+            Custom,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "outputRows" | "output_rows" => Ok(GeneratedField::OutputRows),
+                            "elapsedCompute" | "elapsed_compute" => Ok(GeneratedField::ElapsedCompute),
+                            "spillCount" | "spill_count" => Ok(GeneratedField::SpillCount),
+                            "spilledBytes" | "spilled_bytes" => Ok(GeneratedField::SpilledBytes),
+                            "outputBytes" | "output_bytes" => Ok(GeneratedField::OutputBytes),
+                            "outputBatches" | "output_batches" => Ok(GeneratedField::OutputBatches),
+                            "spilledRows" | "spilled_rows" => Ok(GeneratedField::SpilledRows),
+                            "currentMemoryUsage" | "current_memory_usage" => Ok(GeneratedField::CurrentMemoryUsage),
+                            "count" => Ok(GeneratedField::Count),
+                            "gauge" => Ok(GeneratedField::Gauge),
+                            "peakMemoryUsage" | "peak_memory_usage" => Ok(GeneratedField::PeakMemoryUsage),
+                            "time" => Ok(GeneratedField::Time),
+                            "startTimestamp" | "start_timestamp" => Ok(GeneratedField::StartTimestamp),
+                            "endTimestamp" | "end_timestamp" => Ok(GeneratedField::EndTimestamp),
+                            "pruning" => Ok(GeneratedField::Pruning),
+                            "ratio" => Ok(GeneratedField::Ratio),
+                            "custom" => Ok(GeneratedField::Custom),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MetricValueNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MetricValueNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MetricValueNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut value__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::OutputRows => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("outputRows"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| metric_value_node::Value::OutputRows(x.0));
+                        }
+                        GeneratedField::ElapsedCompute => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("elapsedCompute"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| metric_value_node::Value::ElapsedCompute(x.0));
+                        }
+                        GeneratedField::SpillCount => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("spillCount"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| metric_value_node::Value::SpillCount(x.0));
+                        }
+                        GeneratedField::SpilledBytes => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("spilledBytes"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| metric_value_node::Value::SpilledBytes(x.0));
+                        }
+                        GeneratedField::OutputBytes => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("outputBytes"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| metric_value_node::Value::OutputBytes(x.0));
+                        }
+                        GeneratedField::OutputBatches => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("outputBatches"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| metric_value_node::Value::OutputBatches(x.0));
+                        }
+                        GeneratedField::SpilledRows => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("spilledRows"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| metric_value_node::Value::SpilledRows(x.0));
+                        }
+                        GeneratedField::CurrentMemoryUsage => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("currentMemoryUsage"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| metric_value_node::Value::CurrentMemoryUsage(x.0));
+                        }
+                        GeneratedField::Count => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("count"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<_>>()?.map(metric_value_node::Value::Count)
+;
+                        }
+                        GeneratedField::Gauge => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("gauge"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<_>>()?.map(metric_value_node::Value::Gauge)
+;
+                        }
+                        GeneratedField::PeakMemoryUsage => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("peakMemoryUsage"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<_>>()?.map(metric_value_node::Value::PeakMemoryUsage)
+;
+                        }
+                        GeneratedField::Time => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("time"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<_>>()?.map(metric_value_node::Value::Time)
+;
+                        }
+                        GeneratedField::StartTimestamp => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("startTimestamp"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<_>>()?.map(metric_value_node::Value::StartTimestamp)
+;
+                        }
+                        GeneratedField::EndTimestamp => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("endTimestamp"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<_>>()?.map(metric_value_node::Value::EndTimestamp)
+;
+                        }
+                        GeneratedField::Pruning => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pruning"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<_>>()?.map(metric_value_node::Value::Pruning)
+;
+                        }
+                        GeneratedField::Ratio => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ratio"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<_>>()?.map(metric_value_node::Value::Ratio)
+;
+                        }
+                        GeneratedField::Custom => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("custom"));
+                            }
+                            value__ = map_.next_value::<::std::option::Option<_>>()?.map(metric_value_node::Value::Custom)
+;
+                        }
+                    }
+                }
+                Ok(MetricValueNode {
+                    value: value__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MetricValueNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for MetricsSetNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.metrics.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.MetricsSetNode", len)?;
+        if !self.metrics.is_empty() {
+            struct_ser.serialize_field("metrics", &self.metrics)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MetricsSetNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "metrics",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Metrics,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "metrics" => Ok(GeneratedField::Metrics),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MetricsSetNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.MetricsSetNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MetricsSetNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut metrics__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Metrics => {
+                            if metrics__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("metrics"));
+                            }
+                            metrics__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(MetricsSetNode {
+                    metrics: metrics__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.MetricsSetNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for NamedMetricValue {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.value != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.NamedMetricValue", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if self.value != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("value", ToString::to_string(&self.value).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for NamedMetricValue {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "value",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Value,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "value" => Ok(GeneratedField::Value),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = NamedMetricValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.NamedMetricValue")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<NamedMetricValue, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut value__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Value => {
+                            if value__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("value"));
+                            }
+                            value__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(NamedMetricValue {
+                    name: name__.unwrap_or_default(),
+                    value: value__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.NamedMetricValue", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for NamedStructField {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -25694,6 +26915,161 @@ impl<'de> serde::Deserialize<'de> for ProjectionNode {
         deserializer.deserialize_struct("datafusion.ProjectionNode", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for PruningMetricValue {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.pruned != 0 {
+            len += 1;
+        }
+        if self.matched != 0 {
+            len += 1;
+        }
+        if self.fully_matched != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.PruningMetricValue", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if self.pruned != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("pruned", ToString::to_string(&self.pruned).as_str())?;
+        }
+        if self.matched != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("matched", ToString::to_string(&self.matched).as_str())?;
+        }
+        if self.fully_matched != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("fullyMatched", ToString::to_string(&self.fully_matched).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for PruningMetricValue {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "pruned",
+            "matched",
+            "fully_matched",
+            "fullyMatched",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Pruned,
+            Matched,
+            FullyMatched,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "pruned" => Ok(GeneratedField::Pruned),
+                            "matched" => Ok(GeneratedField::Matched),
+                            "fullyMatched" | "fully_matched" => Ok(GeneratedField::FullyMatched),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = PruningMetricValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.PruningMetricValue")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<PruningMetricValue, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut pruned__ = None;
+                let mut matched__ = None;
+                let mut fully_matched__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Pruned => {
+                            if pruned__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pruned"));
+                            }
+                            pruned__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Matched => {
+                            if matched__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("matched"));
+                            }
+                            matched__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::FullyMatched => {
+                            if fully_matched__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("fullyMatched"));
+                            }
+                            fully_matched__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(PruningMetricValue {
+                    name: name__.unwrap_or_default(),
+                    pruned: pruned__.unwrap_or_default(),
+                    matched: matched__.unwrap_or_default(),
+                    fully_matched: fully_matched__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.PruningMetricValue", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for RangeRepartition {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -25893,6 +27269,254 @@ impl<'de> serde::Deserialize<'de> for RangeSplitPoint {
             }
         }
         deserializer.deserialize_struct("datafusion.RangeSplitPoint", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for RatioMergeStrategyNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::RatioMergeStrategyUnspecified => "RATIO_MERGE_STRATEGY_UNSPECIFIED",
+            Self::RatioMergeStrategyAddPartAddTotal => "RATIO_MERGE_STRATEGY_ADD_PART_ADD_TOTAL",
+            Self::RatioMergeStrategyAddPartSetTotal => "RATIO_MERGE_STRATEGY_ADD_PART_SET_TOTAL",
+            Self::RatioMergeStrategySetPartAddTotal => "RATIO_MERGE_STRATEGY_SET_PART_ADD_TOTAL",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for RatioMergeStrategyNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "RATIO_MERGE_STRATEGY_UNSPECIFIED",
+            "RATIO_MERGE_STRATEGY_ADD_PART_ADD_TOTAL",
+            "RATIO_MERGE_STRATEGY_ADD_PART_SET_TOTAL",
+            "RATIO_MERGE_STRATEGY_SET_PART_ADD_TOTAL",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl serde::de::Visitor<'_> for GeneratedVisitor {
+            type Value = RatioMergeStrategyNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "RATIO_MERGE_STRATEGY_UNSPECIFIED" => Ok(RatioMergeStrategyNode::RatioMergeStrategyUnspecified),
+                    "RATIO_MERGE_STRATEGY_ADD_PART_ADD_TOTAL" => Ok(RatioMergeStrategyNode::RatioMergeStrategyAddPartAddTotal),
+                    "RATIO_MERGE_STRATEGY_ADD_PART_SET_TOTAL" => Ok(RatioMergeStrategyNode::RatioMergeStrategyAddPartSetTotal),
+                    "RATIO_MERGE_STRATEGY_SET_PART_ADD_TOTAL" => Ok(RatioMergeStrategyNode::RatioMergeStrategySetPartAddTotal),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for RatioMetricValue {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.part != 0 {
+            len += 1;
+        }
+        if self.total != 0 {
+            len += 1;
+        }
+        if self.merge_strategy != 0 {
+            len += 1;
+        }
+        if self.display_raw_values {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.RatioMetricValue", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if self.part != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("part", ToString::to_string(&self.part).as_str())?;
+        }
+        if self.total != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("total", ToString::to_string(&self.total).as_str())?;
+        }
+        if self.merge_strategy != 0 {
+            let v = RatioMergeStrategyNode::try_from(self.merge_strategy)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.merge_strategy)))?;
+            struct_ser.serialize_field("mergeStrategy", &v)?;
+        }
+        if self.display_raw_values {
+            struct_ser.serialize_field("displayRawValues", &self.display_raw_values)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for RatioMetricValue {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "part",
+            "total",
+            "merge_strategy",
+            "mergeStrategy",
+            "display_raw_values",
+            "displayRawValues",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Part,
+            Total,
+            MergeStrategy,
+            DisplayRawValues,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "part" => Ok(GeneratedField::Part),
+                            "total" => Ok(GeneratedField::Total),
+                            "mergeStrategy" | "merge_strategy" => Ok(GeneratedField::MergeStrategy),
+                            "displayRawValues" | "display_raw_values" => Ok(GeneratedField::DisplayRawValues),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = RatioMetricValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.RatioMetricValue")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<RatioMetricValue, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut part__ = None;
+                let mut total__ = None;
+                let mut merge_strategy__ = None;
+                let mut display_raw_values__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Part => {
+                            if part__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("part"));
+                            }
+                            part__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Total => {
+                            if total__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("total"));
+                            }
+                            total__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::MergeStrategy => {
+                            if merge_strategy__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("mergeStrategy"));
+                            }
+                            merge_strategy__ = Some(map_.next_value::<RatioMergeStrategyNode>()? as i32);
+                        }
+                        GeneratedField::DisplayRawValues => {
+                            if display_raw_values__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("displayRawValues"));
+                            }
+                            display_raw_values__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(RatioMetricValue {
+                    name: name__.unwrap_or_default(),
+                    part: part__.unwrap_or_default(),
+                    total: total__.unwrap_or_default(),
+                    merge_strategy: merge_strategy__.unwrap_or_default(),
+                    display_raw_values: display_raw_values__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.RatioMetricValue", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for RecursionUnnestOption {

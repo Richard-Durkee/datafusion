@@ -1005,6 +1005,15 @@ impl MetricValue {
                     value: other_value, ..
                 },
             ) => {
+                // A type's own `aggregate` may expect only its own type, so a
+                // value that arrived without its type turns the accumulator
+                // into one too.
+                #[cfg(feature = "proto")]
+                if super::proto::is_undecoded(other_value)
+                    && !super::proto::is_undecoded(value)
+                {
+                    *value = super::proto::to_undecoded(value);
+                }
                 value.aggregate(Arc::clone(other_value));
             }
             m @ (_, _) => {

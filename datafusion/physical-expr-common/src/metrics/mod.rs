@@ -11,6 +11,8 @@ mod custom;
 mod custom_proto;
 mod elapsed_compute;
 mod expression;
+#[cfg(feature = "proto")]
+mod proto;
 mod snapshot;
 mod value;
 
@@ -39,6 +41,8 @@ pub use custom_proto::{
 };
 pub use elapsed_compute::{ElapsedComputeFuture, ElapsedComputeFutureExt};
 pub use expression::ExpressionEvaluatorMetrics;
+#[cfg(feature = "proto")]
+pub use proto::UndecodedCustomMetric;
 pub use value::{
     Count, Gauge, MetricValue, PruningMetrics, RatioMergeStrategy, RatioMetrics,
     ScopedTimerGuard, Time, Timestamp,
