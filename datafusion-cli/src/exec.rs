@@ -252,7 +252,7 @@ impl StatementExecutor {
         let sql = sampler.as_ref().map(|_| self.statement.to_string());
         let record_failure = |e: &DataFusionError| {
             if let (Some(sampler), Some(sql)) = (&sampler, &sql) {
-                sampler.record_failed(sql, e);
+                sampler.record_failed(sql, now, e);
             }
         };
         let (df, adjusted) = self

@@ -31,6 +31,10 @@
 //! recursive term of a recursive query is rebuilt on every iteration, so its
 //! sampled nodes stay at zero.
 //!
+//! A statement that fails to parse writes nothing. If the process is killed
+//! while a statement runs with `-c` or `-f`, its start record has no matching
+//! end record, so readers must tolerate a missing `statement_end`.
+//!
 //! [`BaselineMetrics`]: datafusion::physical_plan::metrics::BaselineMetrics
 
 use std::fs::File;
@@ -110,9 +114,21 @@ impl MetricsSampler {
     }
 
     /// Records a statement that failed before it had a physical plan to sample.
-    pub(crate) fn record_failed(&self, sql: &str, error: &DataFusionError) {
+    pub(crate) fn record_failed(
+        &self,
+        sql: &str,
+        started: Instant,
+        error: &DataFusionError,
+    ) {
         let statement = self.write_start(sql);
-        write_end(&self.out, statement, 0.0, "error", Some(&error.to_string()));
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        write_end(
+            &self.out,
+            statement,
+            elapsed_ms,
+            "error",
+            Some(&error.to_string()),
+        );
     }
 
     fn write_start(&self, sql: &str) -> u64 {
@@ -372,26 +388,32 @@ mod tests {
         let path = dir.join("metrics.jsonl");
         let sampler = MetricsSampler::try_new(&path, Duration::from_millis(1))?;
         let ctx = SessionContext::new();
-        let sql =
-            "SELECT v % 13, count(*) FROM generate_series(1, 300000) AS t(v) GROUP BY 1";
-        for _ in 0..60 {
+        // Long enough for ticks to land while each statement runs, so the race is hit.
+        let sql = "SELECT v % 100003, count(*) FROM generate_series(1, 2000000) AS t(v) GROUP BY 1";
+        for _ in 0..40 {
             let plan = ctx.sql(sql).await?.create_physical_plan().await?;
             let guard = sampler.start(sql, Arc::clone(&plan));
             let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await;
             guard.finish(&batches);
         }
         let mut ended = std::collections::HashSet::new();
+        let mut snapshots = 0;
         for line in std::fs::read_to_string(&path)?.lines() {
             let r: Value = serde_json::from_str(line).unwrap();
             let statement = r["statement"].as_u64().unwrap();
             if r["type"] == "snapshot" {
+                snapshots += 1;
                 assert!(!ended.contains(&statement), "snapshot after end: {line}");
             }
             if r["type"] == "statement_end" {
                 ended.insert(statement);
             }
         }
-        assert_eq!(ended.len(), 60);
+        assert_eq!(ended.len(), 40);
+        assert!(
+            snapshots > 4 * 40,
+            "only {snapshots} snapshots; the race isn't exercised"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -408,6 +430,7 @@ mod tests {
         drop(sampler.start("SELECT 1", plan));
         sampler.record_failed(
             "SELECT * FROM nosuch",
+            Instant::now(),
             &DataFusionError::Plan("table not found".to_string()),
         );
         let records: Vec<Value> = std::fs::read_to_string(&path)?
