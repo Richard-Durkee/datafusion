@@ -10879,6 +10879,20 @@ FROM (SELECT DISTINCT a, b FROM multi_distinct)
 ----
 -0.301511344578 10
 
+# Literal arguments, such as a delimiter or a percentile, stay literals
+query ?IR
+SELECT array_sort(string_to_array(string_agg(DISTINCT c, ','), ',')), count(DISTINCT a),
+  approx_percentile_cont(DISTINCT b, 0.99, 50)
+FROM multi_distinct
+----
+[x, y, z] 3 30
+
+# An aggregate whose arguments are all literals keeps the plan as it was
+query II
+SELECT count(DISTINCT 1), count(DISTINCT a) FROM multi_distinct WHERE a > 100
+----
+0 0
+
 statement ok
 SET datafusion.optimizer.multi_distinct_to_grouping_sets = false;
 
