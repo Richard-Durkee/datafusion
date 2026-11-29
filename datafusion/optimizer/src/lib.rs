@@ -71,6 +71,7 @@ pub use optimizer::{
 };
 
 pub(crate) mod join_key_set;
+mod multi_distinct_to_grouping_sets;
 mod plan_signature;
 
 #[cfg(test)]

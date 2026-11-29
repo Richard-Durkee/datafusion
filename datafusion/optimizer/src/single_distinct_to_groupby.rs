@@ -6,6 +6,9 @@
 
 use std::sync::Arc;
 
+use crate::multi_distinct_to_grouping_sets::{
+    is_ungrouped_multi_distinct, rewrite_ungrouped_multi_distinct,
+};
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
@@ -254,9 +257,18 @@ impl OptimizerRule for SingleDistinctToGroupBy {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>, DataFusionError> {
-        if !matches!(plan, LogicalPlan::Aggregate(_)) {
-            return Ok(Transformed::no(plan));
-        }
+        let plan = match plan {
+            LogicalPlan::Aggregate(aggregate)
+                if config.options().optimizer.multi_distinct_to_grouping_sets
+                    && is_ungrouped_multi_distinct(&aggregate) =>
+            {
+                return Ok(Transformed::yes(rewrite_ungrouped_multi_distinct(
+                    aggregate,
+                )?));
+            }
+            LogicalPlan::Aggregate(_) => plan,
+            _ => return Ok(Transformed::no(plan)),
+        };
         let count_rollup = CountRollup::try_new(config);
         match plan {
             LogicalPlan::Aggregate(Aggregate {

@@ -10806,3 +10806,81 @@ b 3.000000 1 1
 
 statement ok
 DROP TABLE s_decimal_distinct;
+
+# With multi_distinct_to_grouping_sets, an aggregate without GROUP BY whose
+# DISTINCT aggregates take several sets of arguments is rewritten into a grouped
+# aggregate over grouping sets, which can spill.
+statement ok
+SET datafusion.optimizer.multi_distinct_to_grouping_sets = true;
+
+statement ok
+CREATE TABLE multi_distinct(a INT, b INT, c VARCHAR) AS VALUES
+  (1, 10, 'x'), (1, 20, 'y'), (2, 20, 'x'), (NULL, 30, NULL),
+  (2, NULL, 'z'), (3, 10, 'x'), (3, 10, 'x');
+
+query TT
+EXPLAIN SELECT count(DISTINCT a), sum(DISTINCT b) FROM multi_distinct
+----
+logical_plan
+01)Projection: count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)) AS count(DISTINCT multi_distinct.a), sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2)) AS sum(DISTINCT multi_distinct.b)
+02)--Aggregate: groupBy=[[]], aggr=[[count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)), sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2))]]
+03)----Aggregate: groupBy=[[GROUPING SETS ((multi_distinct.a AS distinct_arg_0), (CAST(multi_distinct.b AS Int64) AS distinct_arg_1))]], aggr=[[]]
+04)------TableScan: multi_distinct projection=[a, b]
+physical_plan
+01)ProjectionExec: expr=[count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1))@0 as count(DISTINCT multi_distinct.a), sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2))@1 as sum(DISTINCT multi_distinct.b)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)), sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)), sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2))]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[distinct_arg_0@0 as distinct_arg_0, distinct_arg_1@1 as distinct_arg_1, __grouping_id@2 as __grouping_id], aggr=[]
+06)----------RepartitionExec: partitioning=Hash([distinct_arg_0@0, distinct_arg_1@1, __grouping_id@2], 4), input_partitions=1
+07)------------AggregateExec: mode=Partial, gby=[(a@0 as distinct_arg_0, NULL as distinct_arg_1), (NULL as distinct_arg_0, CAST(b@1 AS Int64) as distinct_arg_1)], aggr=[]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query III
+SELECT count(DISTINCT a), count(DISTINCT b), count(DISTINCT c) FROM multi_distinct
+----
+3 3 3
+
+# Shared and overlapping arguments, and an expression as an argument
+query IIIIR
+SELECT count(DISTINCT a), count(DISTINCT a + 1), sum(DISTINCT a), sum(DISTINCT b), avg(DISTINCT b)
+FROM multi_distinct
+----
+3 3 6 60 20
+
+# NULL is one of the distinct values array_agg keeps
+query ??
+SELECT array_sort(array_agg(DISTINCT a)), array_sort(array_agg(DISTINCT c)) FROM multi_distinct
+----
+[NULL, 1, 2, 3] [NULL, x, y, z]
+
+query IIIR
+SELECT count(DISTINCT a), count(DISTINCT b), sum(DISTINCT a), avg(DISTINCT b)
+FROM multi_distinct WHERE a > 100
+----
+0 0 NULL NULL
+
+# A non-DISTINCT aggregate keeps the plan as it was
+query III
+SELECT count(DISTINCT a), count(DISTINCT b), count(*) FROM multi_distinct
+----
+3 3 7
+
+# Aggregates that cannot run with DISTINCT natively are deduplicated by the
+# grouping sets
+query RR
+SELECT corr(DISTINCT a, b), stddev(DISTINCT b) FROM multi_distinct
+----
+-0.301511344578 10
+
+query RR
+SELECT corr(a, b), (SELECT stddev(b) FROM (SELECT DISTINCT b FROM multi_distinct))
+FROM (SELECT DISTINCT a, b FROM multi_distinct)
+----
+-0.301511344578 10
+
+statement ok
+SET datafusion.optimizer.multi_distinct_to_grouping_sets = false;
+
+statement ok
+DROP TABLE multi_distinct;

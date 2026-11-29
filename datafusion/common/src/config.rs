@@ -1942,6 +1942,17 @@ config_namespace! {
         /// spilling with the rewrite may fail with this option enabled. One target
         /// partition can still have multiple input partitions and merge native states.
         pub single_distinct_prefer_native: bool, default = false
+
+        /// When set to true, an aggregate without GROUP BY whose DISTINCT aggregates
+        /// take more than one set of arguments, such as
+        /// `count(DISTINCT a), count(DISTINCT b)`, is rewritten into a grouped
+        /// aggregate over one grouping set per set of arguments.
+        ///
+        /// Without the rewrite, each DISTINCT aggregate keeps every distinct value in
+        /// memory and the query cannot spill. With it, the deduplication can spill,
+        /// but the input is expanded once per set of arguments, which is slower when
+        /// the distinct values fit in memory.
+        pub multi_distinct_to_grouping_sets: bool, default = false
     }
 }
 
