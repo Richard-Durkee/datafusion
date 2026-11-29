@@ -10887,6 +10887,20 @@ FROM multi_distinct
 ----
 [x, y, z] 3 30
 
+# A placeholder is a literal once the statement is executed
+statement ok
+PREPARE multi_distinct_delimiter(VARCHAR) AS
+SELECT array_sort(string_to_array(string_agg(DISTINCT c, $1), $1)), count(DISTINCT a)
+FROM multi_distinct;
+
+query ?I
+EXECUTE multi_distinct_delimiter('|');
+----
+[x, y, z] 3
+
+statement ok
+DEALLOCATE multi_distinct_delimiter;
+
 # An aggregate whose arguments are all literals keeps the plan as it was
 query II
 SELECT count(DISTINCT 1), count(DISTINCT a) FROM multi_distinct WHERE a > 100
