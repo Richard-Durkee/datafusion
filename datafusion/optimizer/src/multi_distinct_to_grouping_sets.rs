@@ -33,113 +33,132 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion_common::{Column, Result, ScalarValue, internal_err};
+use datafusion_common::{Column, Result, ScalarValue};
 use datafusion_expr::builder::project;
-use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams, GroupingSet};
+use datafusion_expr::expr::{
+    AggregateFunction, AggregateFunctionParams, GroupingSet, NullTreatment,
+};
 use datafusion_expr::utils::grouping_set_to_exprlist;
 use datafusion_expr::{
-    Expr, cast, lit, logical_plan::Aggregate, logical_plan::LogicalPlan,
+    AggregateUDF, Expr, cast, lit, logical_plan::Aggregate, logical_plan::LogicalPlan,
 };
 
-/// Whether `aggregate` has no `GROUP BY`, only `DISTINCT` aggregates without
-/// `FILTER` or `ORDER BY`, and more than one set of distinct arguments.
-pub(crate) fn is_ungrouped_multi_distinct(aggregate: &Aggregate) -> bool {
+/// The DISTINCT aggregates of an aggregate the rewrite accepts.
+pub(crate) struct MultiDistinct {
+    /// Each distinct argument expression once, in order of first appearance
+    arguments: Vec<Expr>,
+    /// One set of positions in `arguments` per grouping set
+    argument_sets: Vec<Vec<usize>>,
+    calls: Vec<Call>,
+}
+
+struct Call {
+    func: Arc<AggregateUDF>,
+    null_treatment: Option<NullTreatment>,
+    args: Vec<CallArgument>,
+    /// Position of the call's grouping set in `argument_sets`
+    set: usize,
+}
+
+/// An argument of a rewritten call: a position in the distinct arguments, or a
+/// literal passed through unchanged.
+enum CallArgument {
+    Distinct(usize),
+    Literal(Expr),
+}
+
+/// Returns the DISTINCT aggregates of `aggregate` if it has no `GROUP BY`,
+/// only `DISTINCT` aggregates without `FILTER` or `ORDER BY`, and more than one
+/// set of distinct arguments.
+pub(crate) fn ungrouped_multi_distinct(aggregate: &Aggregate) -> Option<MultiDistinct> {
     if !aggregate.group_expr.is_empty() {
-        return false;
+        return None;
     }
+    let mut arguments: Vec<Expr> = vec![];
     let mut argument_sets: Vec<Vec<usize>> = vec![];
-    let mut arguments: Vec<&Expr> = vec![];
+    let mut calls = Vec::with_capacity(aggregate.aggr_expr.len());
     for expr in &aggregate.aggr_expr {
         let Expr::AggregateFunction(AggregateFunction {
+            func,
             params:
                 AggregateFunctionParams {
                     distinct: true,
                     args,
                     filter: None,
                     order_by,
-                    ..
+                    null_treatment,
                 },
-            ..
-        }) = expr
+        }) = unalias(expr)
         else {
-            return false;
+            return None;
         };
         if !order_by.is_empty() {
-            return false;
+            return None;
         }
-        let distinct_args = args
+        let args = args
             .iter()
-            .filter(|arg| !is_literal(arg))
+            .map(|arg| {
+                let arg = unalias(arg);
+                if is_literal(arg) {
+                    return CallArgument::Literal(arg.clone());
+                }
+                CallArgument::Distinct(
+                    arguments.iter().position(|a| a == arg).unwrap_or_else(|| {
+                        arguments.push(arg.clone());
+                        arguments.len() - 1
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut positions = args
+            .iter()
+            .filter_map(|arg| match arg {
+                CallArgument::Distinct(position) => Some(*position),
+                CallArgument::Literal(_) => None,
+            })
             .collect::<Vec<_>>();
         // With only literal arguments the grouping set would be `()`, which
         // yields a row even for an empty input
-        if distinct_args.is_empty() {
-            return false;
+        if positions.is_empty() {
+            return None;
         }
-        let set = distinct_set(distinct_args.into_iter().map(|arg| {
-            arguments.iter().position(|a| *a == arg).unwrap_or_else(|| {
-                arguments.push(arg);
-                arguments.len() - 1
-            })
-        }));
-        if !argument_sets.contains(&set) {
-            argument_sets.push(set);
-        }
-    }
-    // The grouping id needs a bit per argument
-    argument_sets.len() > 1 && arguments.len() < 64
-}
-
-/// Rewrites an aggregate accepted by [`is_ungrouped_multi_distinct`].
-pub(crate) fn rewrite_ungrouped_multi_distinct(
-    aggregate: Aggregate,
-) -> Result<LogicalPlan> {
-    let Aggregate {
-        input,
-        aggr_expr,
-        schema,
-        ..
-    } = aggregate;
-
-    // Each distinct argument expression once, in order of first appearance,
-    // and each aggregate's set of arguments as positions in that list.
-    // Literal arguments, such as a delimiter, stay as they are.
-    let mut arguments: Vec<Expr> = vec![];
-    let mut argument_sets: Vec<Vec<usize>> = vec![];
-    let mut calls = Vec::with_capacity(aggr_expr.len());
-    for expr in aggr_expr {
-        let Expr::AggregateFunction(AggregateFunction { func, params }) = expr else {
-            return internal_err!("Expected an aggregate function, got {expr}");
-        };
-        let call_args = params
-            .args
-            .into_iter()
-            .map(|arg| {
-                if is_literal(&arg) {
-                    return CallArgument::Literal(arg);
-                }
-                CallArgument::Distinct(match arguments.iter().position(|a| *a == arg) {
-                    Some(position) => position,
-                    None => {
-                        arguments.push(arg);
-                        arguments.len() - 1
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        let positions = distinct_set(call_args.iter().filter_map(|arg| match arg {
-            CallArgument::Distinct(position) => Some(*position),
-            CallArgument::Literal(_) => None,
-        }));
-        let set = match argument_sets.iter().position(|s| *s == positions) {
-            Some(set) => set,
-            None => {
+        // Order and repeats don't change which argument tuples are distinct
+        positions.sort_unstable();
+        positions.dedup();
+        let set = argument_sets
+            .iter()
+            .position(|s| *s == positions)
+            .unwrap_or_else(|| {
                 argument_sets.push(positions);
                 argument_sets.len() - 1
-            }
-        };
-        calls.push((func, params.null_treatment, call_args, set));
+            });
+        calls.push(Call {
+            func: Arc::clone(func),
+            null_treatment: *null_treatment,
+            args,
+            set,
+        });
     }
+    // The grouping id needs a bit per argument
+    (argument_sets.len() > 1 && arguments.len() < 64).then_some(MultiDistinct {
+        arguments,
+        argument_sets,
+        calls,
+    })
+}
+
+/// Rewrites `aggregate`, whose DISTINCT aggregates [`ungrouped_multi_distinct`]
+/// returned as `multi_distinct`.
+pub(crate) fn rewrite_ungrouped_multi_distinct(
+    aggregate: Aggregate,
+    multi_distinct: MultiDistinct,
+) -> Result<LogicalPlan> {
+    let Aggregate { input, schema, .. } = aggregate;
+    let MultiDistinct {
+        arguments,
+        argument_sets,
+        calls,
+    } = multi_distinct;
 
     let alias = |position: usize| format!("distinct_arg_{position}");
     let grouping_sets = argument_sets
@@ -183,8 +202,9 @@ pub(crate) fn rewrite_ungrouped_multi_distinct(
     let grouping_id = Expr::Column(Column::from_name(Aggregate::INTERNAL_GROUPING_ID));
     let outer_aggr_expr = calls
         .into_iter()
-        .map(|(func, null_treatment, call_args, set)| {
-            let args = call_args
+        .map(|call| {
+            let args = call
+                .args
                 .into_iter()
                 .map(|arg| match arg {
                     CallArgument::Distinct(position) => {
@@ -194,12 +214,14 @@ pub(crate) fn rewrite_ungrouped_multi_distinct(
                 })
                 .collect();
             Expr::AggregateFunction(AggregateFunction::new_udf(
-                func,
+                call.func,
                 args,
                 false,
-                Some(Box::new(grouping_id.clone().eq(grouping_ids[set].clone()))),
+                Some(Box::new(
+                    grouping_id.clone().eq(grouping_ids[call.set].clone()),
+                )),
                 vec![],
-                null_treatment,
+                call.null_treatment,
             ))
         })
         .collect::<Vec<_>>();
@@ -227,25 +249,16 @@ pub(crate) fn rewrite_ungrouped_multi_distinct(
     project(outer, projection)
 }
 
-/// An argument of a rewritten call: a position in the distinct arguments, or a
-/// literal passed through unchanged.
-enum CallArgument {
-    Distinct(usize),
-    Literal(Expr),
-}
-
 /// A placeholder is a literal once a prepared statement is executed.
 fn is_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(..) | Expr::Placeholder(_))
 }
 
-/// The grouping set of a call: its argument positions without order or
-/// repeats, so `f(DISTINCT a, b)` and `g(DISTINCT b, a, a)` share a set.
-fn distinct_set(positions: impl Iterator<Item = usize>) -> Vec<usize> {
-    let mut set = positions.collect::<Vec<_>>();
-    set.sort_unstable();
-    set.dedup();
-    set
+fn unalias(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Alias(alias) => unalias(&alias.expr),
+        expr => expr,
+    }
 }
 
 fn grouping_id_literal(mask: u64, data_type: &DataType) -> Result<Expr> {
@@ -489,6 +502,25 @@ mod tests {
             Projection: corr(distinct_arg_0,distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(1)) AS corr(DISTINCT test.a,test.b), corr(distinct_arg_1,distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)) AS corr(DISTINCT test.b,test.a), count(distinct_arg_2) FILTER (WHERE __grouping_id = UInt8(6)) AS count(DISTINCT test.c) [corr(DISTINCT test.a,test.b):Float64;N, corr(DISTINCT test.b,test.a):Float64;N, count(DISTINCT test.c):Int64]
               Aggregate: groupBy=[[]], aggr=[[corr(distinct_arg_0, distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(1)), corr(distinct_arg_1, distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)), count(distinct_arg_2) FILTER (WHERE __grouping_id = UInt8(6))]] [corr(distinct_arg_0,distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(1)):Float64;N, corr(distinct_arg_1,distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)):Float64;N, count(distinct_arg_2) FILTER (WHERE __grouping_id = UInt8(6)):Int64]
                 Aggregate: groupBy=[[GROUPING SETS ((test.a AS distinct_arg_0, test.b AS distinct_arg_1), (test.c AS distinct_arg_2))]], aggr=[[]] [distinct_arg_0:UInt32;N, distinct_arg_1:UInt32;N, distinct_arg_2:UInt32;N, __grouping_id:UInt8]
+                  TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            ")
+    }
+
+    #[test]
+    fn aliased_aggregate() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![
+                    count_distinct(col("a")).alias("x"),
+                    sum_distinct(col("b").alias("y")),
+                ],
+            )?
+            .build()?;
+        assert_optimized_plan_equal!(plan, true, @r"
+            Projection: count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)) AS x, sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2)) AS sum(DISTINCT y) [x:Int64, sum(DISTINCT y):UInt64;N]
+              Aggregate: groupBy=[[]], aggr=[[count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)), sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2))]] [count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)):Int64, sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2)):UInt64;N]
+                Aggregate: groupBy=[[GROUPING SETS ((test.a AS distinct_arg_0), (test.b AS distinct_arg_1))]], aggr=[[]] [distinct_arg_0:UInt32;N, distinct_arg_1:UInt32;N, __grouping_id:UInt8]
                   TableScan: test [a:UInt32, b:UInt32, c:UInt32]
             ")
     }

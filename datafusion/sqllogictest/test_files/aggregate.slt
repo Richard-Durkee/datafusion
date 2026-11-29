@@ -10901,6 +10901,18 @@ EXECUTE multi_distinct_delimiter('|');
 statement ok
 DEALLOCATE multi_distinct_delimiter;
 
+# Aggregates that coercion or simplification wrapped in an alias
+query III
+SELECT count(DISTINCT a), sum(DISTINCT b * 1), count(DISTINCT c || '') FROM multi_distinct
+----
+3 60 3
+
+# count with several DISTINCT arguments, which cannot run natively
+query II
+SELECT count(DISTINCT a, b), count(DISTINCT c) FROM multi_distinct
+----
+4 3
+
 # An aggregate whose arguments are all literals keeps the plan as it was
 query II
 SELECT count(DISTINCT 1), count(DISTINCT a) FROM multi_distinct WHERE a > 100
