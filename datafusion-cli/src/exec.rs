@@ -22,7 +22,7 @@ use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::logical_expr::{DdlStatement, ExplainFormat, LogicalPlan};
 use datafusion::physical_plan::execution_plan::EmissionType;
 use datafusion::physical_plan::spill::get_record_batch_memory_size;
-use datafusion::physical_plan::{ExecutionPlanProperties, execute_stream};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, execute_stream};
 use datafusion::sql::parser::{DFParserBuilder, Statement};
 use datafusion::sql::sqlparser;
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::io::prelude::*;
+use std::sync::Arc;
 use tokio::signal;
 
 /// run and execute SQL statements and commands, against a context with the given print options
@@ -247,6 +248,7 @@ impl StatementExecutor {
         print_options: &PrintOptions,
     ) -> Result<()> {
         let now = Instant::now();
+        let sql = self.statement.to_string();
         let (df, adjusted) = self
             .create_and_execute_logical_plan(ctx, print_options)
             .await?;
@@ -275,6 +277,31 @@ impl StatementExecutor {
             df
         };
         let physical_plan = df.create_physical_plan().await?;
+        let sampling = print_options
+            .metrics_sampler
+            .as_ref()
+            .map(|sampler| sampler.start(&sql, Arc::clone(&physical_plan)));
+        let result = Self::run_physical_plan(
+            ctx,
+            &print_options,
+            table_options,
+            physical_plan,
+            now,
+        )
+        .await;
+        if let Some(sampling) = sampling {
+            sampling.finish(&result);
+        }
+        result
+    }
+
+    async fn run_physical_plan(
+        ctx: &dyn CliSessionContext,
+        print_options: &PrintOptions,
+        table_options: TableOptions,
+        physical_plan: Arc<dyn ExecutionPlan>,
+        now: Instant,
+    ) -> Result<()> {
         let task_ctx = ctx.task_ctx();
         let options = task_ctx.session_config().options();
 

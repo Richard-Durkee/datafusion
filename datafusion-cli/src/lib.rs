@@ -17,6 +17,7 @@ pub mod exec;
 pub mod functions;
 pub mod helper;
 pub mod highlighter;
+pub mod metrics_sampler;
 pub mod object_storage;
 pub mod pool_type;
 pub mod print_format;

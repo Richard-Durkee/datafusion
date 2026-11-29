@@ -9,6 +9,8 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::metrics_sampler::MetricsSampler;
+
 use crate::object_storage::instrumented::{
     InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry, RequestSummaries,
 };
@@ -134,6 +136,8 @@ pub struct PrintOptions {
     pub target_width: TargetWidth,
     pub color: bool,
     pub instrumented_registry: Arc<InstrumentedObjectStoreRegistry>,
+    /// Samples each statement's operator metrics while it runs, if set.
+    pub metrics_sampler: Option<Arc<MetricsSampler>>,
 }
 
 // Returns the query execution details formatted
@@ -338,6 +342,7 @@ mod tests {
             target_width: TargetWidth::Auto,
             color: true,
             instrumented_registry: Arc::clone(&instrumented_registry),
+            metrics_sampler: None,
         };
 
         let mut print_output: Vec<u8> = Vec::new();

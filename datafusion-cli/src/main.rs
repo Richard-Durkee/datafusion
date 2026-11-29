@@ -8,6 +8,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionConfig;
@@ -22,6 +23,7 @@ use datafusion_cli::functions::{
     ListFilesCacheFunc, MetadataCacheFunc, ParquetFileMetadataFunc, ParquetMetadataFunc,
     ParquetPageIndexFunc, StatisticsCacheFunc,
 };
+use datafusion_cli::metrics_sampler::MetricsSampler;
 use datafusion_cli::object_storage::instrumented::{
     InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry,
 };
@@ -152,6 +154,19 @@ struct Args {
         default_value_t = InstrumentedObjectStoreMode::Disabled
     )]
     object_store_profiling: InstrumentedObjectStoreMode,
+
+    #[clap(
+        long,
+        help = "Write snapshots of each statement's operator metrics, taken while it runs, to this file as JSON Lines"
+    )]
+    metrics_file: Option<String>,
+
+    #[clap(
+        long,
+        default_value_t = 100,
+        help = "Interval between metrics snapshots in milliseconds, used with --metrics-file"
+    )]
+    metrics_interval_ms: u64,
 }
 
 impl Args {
@@ -282,6 +297,14 @@ async fn main_inner() -> Result<()> {
         )),
     );
 
+    let metrics_sampler = match &args.metrics_file {
+        Some(path) => Some(Arc::new(MetricsSampler::try_new(
+            path,
+            Duration::from_millis(args.metrics_interval_ms),
+        )?)),
+        None => None,
+    };
+
     let mut print_options = PrintOptions {
         format: args.format,
         quiet: args.quiet,
@@ -289,6 +312,7 @@ async fn main_inner() -> Result<()> {
         target_width: args.target_width,
         color: args.color,
         instrumented_registry: Arc::clone(&instrumented_registry),
+        metrics_sampler,
     };
 
     let repl_mode = args.repl_mode();
