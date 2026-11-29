@@ -74,6 +74,7 @@ use crate::protobuf::physical_plan_node::PhysicalPlanType;
 use crate::protobuf::{self, proto_error};
 
 pub mod from_proto;
+pub mod metrics;
 pub mod to_proto;
 
 const HUMAN_DISPLAY_ALIAS_PREFIX: &str = "\u{1f}datafusion_human_display_alias_v1:";

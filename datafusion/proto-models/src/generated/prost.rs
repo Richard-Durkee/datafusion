@@ -2848,6 +2848,141 @@ pub struct PhysicalScalarSubqueryExprNode {
         ::prost::alloc::string::String,
     >,
 }
+/// The metrics of one operator, as reported by `ExecutionPlan::metrics`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MetricsSetNode {
+    #[prost(message, repeated, tag = "1")]
+    pub metrics: ::prost::alloc::vec::Vec<MetricNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MetricNode {
+    #[prost(message, optional, tag = "1")]
+    pub value: ::core::option::Option<MetricValueNode>,
+    #[prost(message, repeated, tag = "2")]
+    pub labels: ::prost::alloc::vec::Vec<MetricLabelNode>,
+    /// Absent when the metric covers every partition.
+    #[prost(uint64, optional, tag = "3")]
+    pub partition: ::core::option::Option<u64>,
+    #[prost(enumeration = "super::datafusion_common::MetricType", tag = "4")]
+    pub metric_type: i32,
+    /// Absent for metrics without a category.
+    #[prost(
+        enumeration = "super::datafusion_common::MetricCategory",
+        optional,
+        tag = "5"
+    )]
+    pub metric_category: ::core::option::Option<i32>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MetricLabelNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub value: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MetricValueNode {
+    #[prost(
+        oneof = "metric_value_node::Value",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17"
+    )]
+    pub value: ::core::option::Option<metric_value_node::Value>,
+}
+/// Nested message and enum types in `MetricValueNode`.
+pub mod metric_value_node {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Value {
+        #[prost(uint64, tag = "1")]
+        OutputRows(u64),
+        /// Nanoseconds.
+        #[prost(uint64, tag = "2")]
+        ElapsedCompute(u64),
+        #[prost(uint64, tag = "3")]
+        SpillCount(u64),
+        #[prost(uint64, tag = "4")]
+        SpilledBytes(u64),
+        #[prost(uint64, tag = "5")]
+        OutputBytes(u64),
+        #[prost(uint64, tag = "6")]
+        OutputBatches(u64),
+        #[prost(uint64, tag = "7")]
+        SpilledRows(u64),
+        #[prost(uint64, tag = "8")]
+        CurrentMemoryUsage(u64),
+        #[prost(message, tag = "9")]
+        Count(super::NamedMetricValue),
+        #[prost(message, tag = "10")]
+        Gauge(super::NamedMetricValue),
+        #[prost(message, tag = "11")]
+        PeakMemoryUsage(super::NamedMetricValue),
+        /// Nanoseconds.
+        #[prost(message, tag = "12")]
+        Time(super::NamedMetricValue),
+        #[prost(message, tag = "13")]
+        StartTimestamp(super::TimestampMetricValue),
+        #[prost(message, tag = "14")]
+        EndTimestamp(super::TimestampMetricValue),
+        #[prost(message, tag = "15")]
+        PruningMetrics(super::PruningMetricValue),
+        #[prost(message, tag = "16")]
+        Ratio(super::RatioMetricValue),
+        #[prost(message, tag = "17")]
+        Custom(super::CustomMetricValueNode),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct NamedMetricValue {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub value: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TimestampMetricValue {
+    /// Nanoseconds since the Unix epoch; absent if never recorded.
+    #[prost(int64, optional, tag = "1")]
+    pub nanos: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PruningMetricValue {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub pruned: u64,
+    #[prost(uint64, tag = "3")]
+    pub matched: u64,
+    #[prost(uint64, tag = "4")]
+    pub fully_matched: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RatioMetricValue {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub part: u64,
+    #[prost(uint64, tag = "3")]
+    pub total: u64,
+    #[prost(enumeration = "RatioMergeStrategy", tag = "4")]
+    pub merge_strategy: i32,
+    #[prost(bool, tag = "5")]
+    pub display_raw_values: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CustomMetricValueNode {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// The registered name of the value's type and its own encoding, from
+    /// `CustomMetricValue::try_to_proto`. Empty when the type does not encode
+    /// itself; the receiver then keeps only `display` and `as_usize`.
+    #[prost(string, tag = "2")]
+    pub type_name: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub display: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "5")]
+    pub as_usize: u64,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum AsOfMatchOperator {
@@ -3267,6 +3402,35 @@ impl GenerateSeriesName {
         match value {
             "GS_GENERATE_SERIES" => Some(Self::GsGenerateSeries),
             "GS_RANGE" => Some(Self::GsRange),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RatioMergeStrategy {
+    AddPartAddTotal = 0,
+    AddPartSetTotal = 1,
+    SetPartAddTotal = 2,
+}
+impl RatioMergeStrategy {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::AddPartAddTotal => "RATIO_MERGE_STRATEGY_ADD_PART_ADD_TOTAL",
+            Self::AddPartSetTotal => "RATIO_MERGE_STRATEGY_ADD_PART_SET_TOTAL",
+            Self::SetPartAddTotal => "RATIO_MERGE_STRATEGY_SET_PART_ADD_TOTAL",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "RATIO_MERGE_STRATEGY_ADD_PART_ADD_TOTAL" => Some(Self::AddPartAddTotal),
+            "RATIO_MERGE_STRATEGY_ADD_PART_SET_TOTAL" => Some(Self::AddPartSetTotal),
+            "RATIO_MERGE_STRATEGY_SET_PART_ADD_TOTAL" => Some(Self::SetPartAddTotal),
             _ => None,
         }
     }

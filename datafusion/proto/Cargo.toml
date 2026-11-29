@@ -43,6 +43,7 @@ avro = ["datafusion-datasource-avro"]
 # for additional information.
 
 [dependencies]
+chrono = { workspace = true }
 arrow = { workspace = true }
 datafusion-catalog = { workspace = true }
 datafusion-catalog-listing = { workspace = true }

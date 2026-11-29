@@ -391,7 +391,7 @@ fn from_table_source(
     LogicalPlanNode::try_from_logical_plan(&r, extension_codec)
 }
 
-fn metric_type_from_proto(value: i32) -> Result<MetricType> {
+pub(crate) fn metric_type_from_proto(value: i32) -> Result<MetricType> {
     let pb = protobuf_common::MetricType::try_from(value)
         .map_err(|_| proto_error(format!("Unknown MetricType discriminant: {value}")))?;
     Ok(match pb {
@@ -400,14 +400,14 @@ fn metric_type_from_proto(value: i32) -> Result<MetricType> {
     })
 }
 
-fn metric_type_to_proto(value: MetricType) -> protobuf_common::MetricType {
+pub(crate) fn metric_type_to_proto(value: MetricType) -> protobuf_common::MetricType {
     match value {
         MetricType::Summary => protobuf_common::MetricType::Summary,
         MetricType::Dev => protobuf_common::MetricType::Dev,
     }
 }
 
-fn metric_category_from_proto(value: i32) -> Result<MetricCategory> {
+pub(crate) fn metric_category_from_proto(value: i32) -> Result<MetricCategory> {
     let pb = protobuf_common::MetricCategory::try_from(value).map_err(|_| {
         proto_error(format!("Unknown MetricCategory discriminant: {value}"))
     })?;
@@ -419,7 +419,9 @@ fn metric_category_from_proto(value: i32) -> Result<MetricCategory> {
     })
 }
 
-fn metric_category_to_proto(value: MetricCategory) -> protobuf_common::MetricCategory {
+pub(crate) fn metric_category_to_proto(
+    value: MetricCategory,
+) -> protobuf_common::MetricCategory {
     match value {
         MetricCategory::Rows => protobuf_common::MetricCategory::Rows,
         MetricCategory::Bytes => protobuf_common::MetricCategory::Bytes,

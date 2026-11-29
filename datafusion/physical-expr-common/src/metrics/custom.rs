@@ -52,9 +52,13 @@ use std::{any::Any, fmt::Debug, fmt::Display, sync::Arc};
 ///     }
 ///
 ///     fn aggregate(&self, other: Arc<dyn CustomMetricValue>) {
-///         let other = other.as_any().downcast_ref::<Self>().unwrap();
-///         self.count
-///             .fetch_add(other.count.load(Ordering::Relaxed), Ordering::Relaxed);
+///         // Metrics sent between processes may arrive as another type, so
+///         // fall back to `as_usize` rather than panic.
+///         let count = match other.as_any().downcast_ref::<Self>() {
+///             Some(other) => other.count.load(Ordering::Relaxed),
+///             None => other.as_usize(),
+///         };
+///         self.count.fetch_add(count, Ordering::Relaxed);
 ///     }
 ///
 ///     fn as_any(&self) -> &dyn Any {
