@@ -43,6 +43,7 @@ use datafusion_expr::{
 use datafusion_functions_aggregate::min_max::max_udaf;
 use datafusion_physical_expr::expressions::{LambdaVariable, is_not_null, lambda};
 use datafusion_proto::physical_plan::{
+    ComposedPhysicalExtensionCodec, DefaultPhysicalExtensionCodec,
     DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
     PhysicalProtoConverterExtension,
 };
@@ -96,6 +97,18 @@ fn roundtrip_scalar_udf() -> Result<()> {
     ctx.register_udf(udf);
 
     roundtrip_test_with_context(Arc::new(project), &ctx)
+}
+
+/// [`UDFExtensionCodec`] alone, and behind a codec that writes no payload for
+/// functions in a [`ComposedPhysicalExtensionCodec`].
+fn udf_codecs() -> Vec<Arc<dyn PhysicalExtensionCodec>> {
+    vec![
+        Arc::new(UDFExtensionCodec),
+        Arc::new(ComposedPhysicalExtensionCodec::new(vec![
+            Arc::new(DefaultPhysicalExtensionCodec {}),
+            Arc::new(UDFExtensionCodec),
+        ])),
+    ]
 }
 
 #[derive(Debug)]
@@ -291,7 +304,14 @@ fn roundtrip_scalar_udf_extension_codec() -> Result<()> {
 
     let ctx = SessionContext::new();
     let proto_converter = DefaultPhysicalProtoConverter {};
-    roundtrip_test_and_return(aggregate, &ctx, &UDFExtensionCodec, &proto_converter)?;
+    for codec in udf_codecs() {
+        roundtrip_test_and_return(
+            Arc::clone(&aggregate) as _,
+            &ctx,
+            codec.as_ref(),
+            &proto_converter,
+        )?;
+    }
     Ok(())
 }
 
@@ -372,12 +392,15 @@ fn roundtrip_higher_order_udf_extension_codec() -> Result<()> {
 
     let ctx = SessionContext::new();
     let proto_converter = DefaultPhysicalProtoConverter {};
-    roundtrip_test_and_return(
-        Arc::new(project),
-        &ctx,
-        &UDFExtensionCodec,
-        &proto_converter,
-    )?;
+    let project: Arc<dyn ExecutionPlan> = Arc::new(project);
+    for codec in udf_codecs() {
+        roundtrip_test_and_return(
+            Arc::clone(&project),
+            &ctx,
+            codec.as_ref(),
+            &proto_converter,
+        )?;
+    }
     Ok(())
 }
 
@@ -425,7 +448,14 @@ fn roundtrip_udwf_extension_codec() -> Result<()> {
 
     let ctx = SessionContext::new();
     let proto_converter = DefaultPhysicalProtoConverter {};
-    roundtrip_test_and_return(window, &ctx, &UDFExtensionCodec, &proto_converter)?;
+    for codec in udf_codecs() {
+        roundtrip_test_and_return(
+            Arc::clone(&window) as _,
+            &ctx,
+            codec.as_ref(),
+            &proto_converter,
+        )?;
+    }
     Ok(())
 }
 
@@ -497,7 +527,14 @@ fn roundtrip_aggregate_udf_extension_codec() -> Result<()> {
 
     let ctx = SessionContext::new();
     let proto_converter = DefaultPhysicalProtoConverter {};
-    roundtrip_test_and_return(aggregate, &ctx, &UDFExtensionCodec, &proto_converter)?;
+    for codec in udf_codecs() {
+        roundtrip_test_and_return(
+            Arc::clone(&aggregate) as _,
+            &ctx,
+            codec.as_ref(),
+            &proto_converter,
+        )?;
+    }
     Ok(())
 }
 
@@ -556,5 +593,34 @@ async fn roundtrip_async_func_exec() -> Result<()> {
 
     roundtrip_test_with_context(physical_plan, &ctx)?;
 
+    Ok(())
+}
+
+#[test]
+fn roundtrip_scalar_udf_through_composed_codec() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, true)]));
+    let udf_expr = Arc::new(ScalarFunctionExpr::new(
+        "regex_udf",
+        Arc::new(ScalarUDF::from(MyRegexUdf::new(".*".to_string()))),
+        vec![col("text", &schema)?],
+        Field::new("f", DataType::Int64, true).into(),
+        Arc::new(ConfigOptions::default()),
+    ));
+    let filter = Arc::new(FilterExec::try_new(
+        Arc::new(BinaryExpr::new(udf_expr, Operator::Gt, lit(0i64))),
+        Arc::new(EmptyExec::new(Arc::clone(&schema))),
+    )?);
+
+    // The UDF's codec is second, behind one that does not know the UDF.
+    let codec = ComposedPhysicalExtensionCodec::new(vec![
+        Arc::new(DefaultPhysicalExtensionCodec {}),
+        Arc::new(UDFExtensionCodec),
+    ]);
+    roundtrip_test_and_return(
+        filter,
+        &SessionContext::new(),
+        &codec,
+        &DefaultPhysicalProtoConverter {},
+    )?;
     Ok(())
 }

@@ -1924,6 +1924,7 @@ impl ComposedPhysicalExtensionCodec {
 
         // find the encoder
         for (position, codec) in self.codecs.iter().enumerate() {
+            data.clear();
             match encode(codec.as_ref(), &mut data) {
                 Ok(_) => {
                     encoder_position = Some(position as u32);
@@ -1949,6 +1950,63 @@ impl ComposedPhysicalExtensionCodec {
         proto
             .encode(buf)
             .map_err(|e| internal_datafusion_err!("{e}"))
+    }
+    /// Encodes a function with the first codec that writes a payload for it.
+    ///
+    /// Codecs report `Ok` with an empty payload for functions they don't
+    /// serialize, so a function only goes to the first codec that writes
+    /// bytes. If none does, `buf` stays empty and the function is decoded by
+    /// name.
+    fn encode_function(
+        &self,
+        buf: &mut Vec<u8>,
+        mut encode: impl FnMut(&dyn PhysicalExtensionCodec, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let mut last_err = None;
+        let mut any_ok = false;
+        for (position, codec) in self.codecs.iter().enumerate() {
+            let mut data = vec![];
+            match encode(codec.as_ref(), &mut data) {
+                Ok(()) if data.is_empty() => any_ok = true,
+                Ok(()) => {
+                    let proto = DataEncoderTuple {
+                        encoder_position: position as u32,
+                        blob: data,
+                    };
+                    return proto
+                        .encode(buf)
+                        .map_err(|e| internal_datafusion_err!("{e}"));
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        match last_err {
+            Some(err) if !any_ok => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    /// Decodes a function encoded by [`Self::encode_function`]. An empty
+    /// payload names a function that no codec wrote bytes for, so every codec
+    /// gets a chance to resolve the name.
+    fn decode_function<R>(
+        &self,
+        buf: &[u8],
+        mut decode: impl FnMut(&dyn PhysicalExtensionCodec, &[u8]) -> Result<R>,
+    ) -> Result<R> {
+        if !buf.is_empty() {
+            return self.decode_protobuf(buf, decode);
+        }
+        let mut last_err = None;
+        for codec in &self.codecs {
+            match decode(codec.as_ref(), buf) {
+                Ok(r) => return Ok(r),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            DataFusionError::NotImplemented("Empty list of composed codecs".to_owned())
+        }))
     }
 }
 
@@ -1977,19 +2035,65 @@ impl PhysicalExtensionCodec for ComposedPhysicalExtensionCodec {
     }
 
     fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
-        self.decode_protobuf(buf, |codec, data| codec.try_decode_udf(name, data))
+        self.decode_function(buf, |codec, data| codec.try_decode_udf(name, data))
     }
 
     fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
-        self.encode_protobuf(buf, |codec, data| codec.try_encode_udf(node, data))
+        self.encode_function(buf, |codec, data| codec.try_encode_udf(node, data))
+    }
+
+    fn try_decode_higher_order_function(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<HigherOrderUDF>> {
+        self.decode_function(buf, |codec, data| {
+            codec.try_decode_higher_order_function(name, data)
+        })
+    }
+
+    fn try_encode_higher_order_function(
+        &self,
+        node: &HigherOrderUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.encode_function(buf, |codec, data| {
+            codec.try_encode_higher_order_function(node, data)
+        })
+    }
+
+    fn try_decode_expr(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn PhysicalExpr>],
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        self.decode_protobuf(buf, |codec, data| codec.try_decode_expr(data, inputs, ctx))
+    }
+
+    fn try_encode_expr(
+        &self,
+        node: &Arc<dyn PhysicalExpr>,
+        buf: &mut Vec<u8>,
+        ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<()> {
+        self.encode_protobuf(buf, |codec, data| codec.try_encode_expr(node, data, ctx))
     }
 
     fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
-        self.decode_protobuf(buf, |codec, data| codec.try_decode_udaf(name, data))
+        self.decode_function(buf, |codec, data| codec.try_decode_udaf(name, data))
     }
 
     fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
-        self.encode_protobuf(buf, |codec, data| codec.try_encode_udaf(node, data))
+        self.encode_function(buf, |codec, data| codec.try_encode_udaf(node, data))
+    }
+
+    fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
+        self.decode_function(buf, |codec, data| codec.try_decode_udwf(name, data))
+    }
+
+    fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
+        self.encode_function(buf, |codec, data| codec.try_encode_udwf(node, data))
     }
 }
 

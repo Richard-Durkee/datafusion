@@ -859,13 +859,26 @@ fn roundtrip_parquet_exec_with_custom_predicate_expr() -> Result<()> {
         }
     }
 
-    let exec_plan = DataSourceExec::from_data_source(scan_config);
+    let exec_plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(scan_config);
 
     let ctx = SessionContext::new();
     roundtrip_test_and_return(
-        exec_plan,
+        Arc::clone(&exec_plan),
         &ctx,
         &CustomPhysicalExtensionCodec {},
+        &DefaultPhysicalProtoConverter {},
+    )?;
+
+    // The same expression, through a composed codec where its codec is second.
+    let composed =
+        datafusion_proto::physical_plan::ComposedPhysicalExtensionCodec::new(vec![
+            Arc::new(DefaultPhysicalExtensionCodec {}),
+            Arc::new(CustomPhysicalExtensionCodec {}),
+        ]);
+    roundtrip_test_and_return(
+        exec_plan,
+        &ctx,
+        &composed,
         &DefaultPhysicalProtoConverter {},
     )?;
     Ok(())
