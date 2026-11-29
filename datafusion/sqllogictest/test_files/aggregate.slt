@@ -10907,6 +10907,12 @@ SELECT count(DISTINCT a), sum(DISTINCT b * 1), count(DISTINCT c || '') FROM mult
 ----
 3 60 3
 
+# Two aggregates that differ only by that alias are computed once
+query III
+SELECT sum(DISTINCT b * 1), sum(DISTINCT b), count(DISTINCT a) FROM multi_distinct
+----
+60 60 3
+
 # count with several DISTINCT arguments, which cannot run natively
 query II
 SELECT count(DISTINCT a, b), count(DISTINCT c) FROM multi_distinct

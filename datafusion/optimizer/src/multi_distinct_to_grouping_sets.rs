@@ -200,7 +200,10 @@ pub(crate) fn rewrite_ungrouped_multi_distinct(
         .collect::<Result<Vec<_>>>()?;
 
     let grouping_id = Expr::Column(Column::from_name(Aggregate::INTERNAL_GROUPING_ID));
-    let outer_aggr_expr = calls
+    // Calls that differed only by an alias are now the same call, and the
+    // outer aggregate computes each once
+    let mut outer_aggr_expr: Vec<Expr> = vec![];
+    let outer_positions = calls
         .into_iter()
         .map(|call| {
             let args = call
@@ -213,7 +216,7 @@ pub(crate) fn rewrite_ungrouped_multi_distinct(
                     CallArgument::Literal(literal) => literal,
                 })
                 .collect();
-            Expr::AggregateFunction(AggregateFunction::new_udf(
+            let expr = Expr::AggregateFunction(AggregateFunction::new_udf(
                 call.func,
                 args,
                 false,
@@ -222,22 +225,31 @@ pub(crate) fn rewrite_ungrouped_multi_distinct(
                 )),
                 vec![],
                 call.null_treatment,
-            ))
+            ));
+            outer_aggr_expr
+                .iter()
+                .position(|e| *e == expr)
+                .unwrap_or_else(|| {
+                    outer_aggr_expr.push(expr);
+                    outer_aggr_expr.len() - 1
+                })
         })
         .collect::<Vec<_>>();
     let outer = LogicalPlan::Aggregate(Aggregate::try_new(
         Arc::new(LogicalPlan::Aggregate(inner)),
         vec![],
-        outer_aggr_expr.clone(),
+        outer_aggr_expr,
     )?);
 
     // Keep the original names and types, so the plan above is unaffected.
-    let projection = outer_aggr_expr
+    let projection = outer_positions
         .into_iter()
         .enumerate()
-        .map(|(idx, expr)| {
+        .map(|(idx, position)| {
             let (qualifier, field) = schema.qualified_field(idx);
-            let current_type = outer.schema().field(idx).data_type();
+            let expr =
+                Expr::Column(Column::from(outer.schema().qualified_field(position)));
+            let current_type = outer.schema().field(position).data_type();
             let expr = if current_type != field.data_type() {
                 cast(expr, field.data_type().clone())
             } else {
@@ -520,6 +532,26 @@ mod tests {
         assert_optimized_plan_equal!(plan, true, @r"
             Projection: count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)) AS x, sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2)) AS sum(DISTINCT y) [x:Int64, sum(DISTINCT y):UInt64;N]
               Aggregate: groupBy=[[]], aggr=[[count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)), sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2))]] [count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)):Int64, sum(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2)):UInt64;N]
+                Aggregate: groupBy=[[GROUPING SETS ((test.a AS distinct_arg_0), (test.b AS distinct_arg_1))]], aggr=[[]] [distinct_arg_0:UInt32;N, distinct_arg_1:UInt32;N, __grouping_id:UInt8]
+                  TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            ")
+    }
+
+    #[test]
+    fn calls_that_differ_only_by_an_alias() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![
+                    count_distinct(col("a").alias("y")),
+                    count_distinct(col("a")),
+                    count_distinct(col("b")),
+                ],
+            )?
+            .build()?;
+        assert_optimized_plan_equal!(plan, true, @r"
+            Projection: count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)) AS count(DISTINCT y), count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)) AS count(DISTINCT test.a), count(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2)) AS count(DISTINCT test.b) [count(DISTINCT y):Int64, count(DISTINCT test.a):Int64, count(DISTINCT test.b):Int64]
+              Aggregate: groupBy=[[]], aggr=[[count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)), count(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2))]] [count(distinct_arg_0) FILTER (WHERE __grouping_id = UInt8(1)):Int64, count(distinct_arg_1) FILTER (WHERE __grouping_id = UInt8(2)):Int64]
                 Aggregate: groupBy=[[GROUPING SETS ((test.a AS distinct_arg_0), (test.b AS distinct_arg_1))]], aggr=[[]] [distinct_arg_0:UInt32;N, distinct_arg_1:UInt32;N, __grouping_id:UInt8]
                   TableScan: test [a:UInt32, b:UInt32, c:UInt32]
             ")
