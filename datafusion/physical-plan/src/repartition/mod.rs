@@ -33,7 +33,9 @@ use crate::{
     PlanProperties, ReplaceChildrenOptions, Statistics, validate_child_count,
 };
 
-use arrow::array::{PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array};
+use arrow::array::{
+    ArrayRef, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array,
+};
 use arrow::compute::take_arrays;
 use arrow::datatypes::{DataType, Schema, SchemaRef, UInt32Type};
 use arrow_schema::SortOptions;
@@ -46,7 +48,7 @@ use datafusion_common::{
     ColumnStatistics, DataFusionError, HashMap, SplitPoint, assert_or_internal_err,
     internal_datafusion_err, internal_err,
 };
-use datafusion_common::{Result, not_impl_err};
+use datafusion_common::{Result, exec_err, not_impl_err, plan_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryConsumer;
@@ -643,6 +645,9 @@ enum BatchPartitionerState {
         exprs: Vec<Arc<dyn PhysicalExpr>>,
         partition_reducer: StrengthReducedU64,
         hash_buffer: Vec<u64>,
+        /// Replaces the default hash and modulo when set.
+        hash_function: Option<Arc<dyn HashPartitionFunction>>,
+        partition_ids: Vec<u32>,
         indices: Vec<Vec<u32>>,
     },
     RoundRobin {
@@ -662,6 +667,29 @@ enum BatchPartitionerState {
 /// Fixed RandomState used for hash repartitioning to ensure consistent behavior across
 /// executions and runs.
 pub const REPARTITION_RANDOM_STATE: SeededRandomState = SeededRandomState::with_seed(0);
+
+/// Assigns rows to output partitions for a hash [`BatchPartitioner`], in place
+/// of DataFusion's own hash and modulo.
+///
+/// Engines that must match another system's row placement, such as Spark's
+/// `pmod(murmur3(key), n)`, implement this and pass it to
+/// [`BatchPartitioner::with_hash_function`].
+///
+/// Rows then no longer land where DataFusion's own hash partitioning would put
+/// them. A plan must not advertise [`Partitioning::Hash`] for such output, or
+/// rules that rely on co-partitioning (such as partitioned joins) give wrong
+/// results.
+pub trait HashPartitionFunction: Debug + Send + Sync {
+    /// Writes the output partition of each row to `partitions`, which has one
+    /// slot per row. `arrays` are the evaluated partitioning expressions, and
+    /// every value written must be less than `num_partitions`.
+    fn partition_rows(
+        &self,
+        arrays: &[ArrayRef],
+        num_partitions: usize,
+        partitions: &mut [u32],
+    ) -> Result<()>;
+}
 
 /// Physical expression that returns the Range partition for each input row.
 ///
@@ -788,7 +816,7 @@ impl RangeExpr {
     /// `on_columns`, to `partition_ids`.
     pub(crate) fn route_partition_ids(
         &self,
-        arrays: &[arrow::array::ArrayRef],
+        arrays: &[ArrayRef],
         partition_ids: &mut Vec<u64>,
     ) -> Result<()> {
         if self.router.split_points().is_empty() {
@@ -1036,6 +1064,8 @@ impl BatchPartitioner {
                 exprs,
                 partition_reducer: StrengthReducedU64::new(num_partitions as u64),
                 hash_buffer: vec![],
+                hash_function: None,
+                partition_ids: vec![],
                 indices: vec![vec![]; num_partitions],
             },
             timer,
@@ -1246,75 +1276,138 @@ impl BatchPartitioner {
                     *next_idx = (*next_idx + 1) % *num_partitions;
                     Box::new(std::iter::once(Ok((idx, batch))))
                 }
-                BatchPartitionerState::Hash {
-                    exprs,
-                    partition_reducer,
-                    hash_buffer,
-                    indices,
-                } => {
-                    // Tracking time required for distributing indexes across output partitions
-                    let timer = self.timer.timer();
-
-                    let arrays =
-                        evaluate_expressions_to_arrays(exprs.as_slice(), &batch)?;
-
-                    hash_buffer.clear();
-                    hash_buffer.resize(batch.num_rows(), 0);
-
-                    create_hashes(
-                        &arrays,
-                        REPARTITION_RANDOM_STATE.random_state(),
-                        hash_buffer,
-                    )?;
-
-                    for v in indices.iter_mut() {
-                        v.clear();
-                    }
-
-                    partition_reducer.partition_indices(hash_buffer, indices);
-
-                    // Finished building index-arrays for output partitions
-                    timer.done();
-
+                BatchPartitionerState::Range { router, .. }
+                    if router.num_split_points() == 0 =>
+                {
+                    Box::new(std::iter::once(Ok((0, batch))))
+                }
+                BatchPartitionerState::Hash { .. }
+                | BatchPartitionerState::Range { .. } => {
+                    self.compute_indices(&batch)?;
+                    let (BatchPartitionerState::Hash { indices, .. }
+                    | BatchPartitionerState::Range { indices, .. }) = &mut self.state
+                    else {
+                        unreachable!()
+                    };
                     let partitioned_batches =
                         Self::partition_grouped_take(&batch, indices, &self.timer)?;
 
                     Box::new(partitioned_batches.into_iter())
                 }
-                BatchPartitionerState::Range {
-                    ordering,
-                    router,
-                    indices,
-                } => {
-                    // Tracking time required for distributing indexes across output partitions
-                    let timer = self.timer.timer();
-                    if router.num_split_points() == 0 {
-                        timer.done();
-                        Box::new(std::iter::once(Ok((0, batch))))
-                    } else {
-                        let arrays = evaluate_expressions_to_arrays(
-                            ordering.iter().map(|e| &e.expr),
-                            &batch,
-                        )?;
-
-                        for v in indices.iter_mut() {
-                            v.clear();
-                        }
-
-                        router.route_indices(&arrays, indices)?;
-
-                        // Finished building index-arrays for output partitions
-                        timer.done();
-
-                        let partitioned_batches =
-                            Self::partition_grouped_take(&batch, indices, &self.timer)?;
-
-                        Box::new(partitioned_batches.into_iter())
-                    }
-                }
             };
 
         Ok(it)
+    }
+
+    /// Places rows with `hash_function` instead of DataFusion's hash and
+    /// modulo. Only a hash partitioner accepts one.
+    pub fn with_hash_function(
+        mut self,
+        hash_function: Arc<dyn HashPartitionFunction>,
+    ) -> Result<Self> {
+        match &mut self.state {
+            BatchPartitionerState::Hash {
+                hash_function: slot,
+                ..
+            } => {
+                *slot = Some(hash_function);
+                Ok(self)
+            }
+            _ => plan_err!("Only a hash BatchPartitioner takes a hash function"),
+        }
+    }
+
+    /// Returns, for each output partition, the indices of the rows of `batch`
+    /// that go to it, in row order.
+    ///
+    /// This is the routing [`Self::partition`] uses, without building the
+    /// output batches, for callers that gather rows themselves (for example a
+    /// shuffle writer that buffers rows from many batches). Round-robin
+    /// partitioners place whole batches and return an error. An empty batch
+    /// gives every partition no rows.
+    pub fn partition_indices(&mut self, batch: &RecordBatch) -> Result<&[Vec<u32>]> {
+        if let BatchPartitionerState::RoundRobin { .. } = self.state {
+            return plan_err!(
+                "A round-robin BatchPartitioner places whole batches, not rows"
+            );
+        }
+        self.compute_indices(batch)?;
+        match &self.state {
+            BatchPartitionerState::Hash { indices, .. }
+            | BatchPartitionerState::Range { indices, .. } => Ok(indices),
+            BatchPartitionerState::RoundRobin { .. } => unreachable!(),
+        }
+    }
+
+    /// Fills the per-partition row indices of a hash or range partitioner.
+    fn compute_indices(&mut self, batch: &RecordBatch) -> Result<()> {
+        // Tracking time required for distributing indexes across output partitions
+        let timer = self.timer.timer();
+        match &mut self.state {
+            BatchPartitionerState::Hash {
+                exprs,
+                partition_reducer,
+                hash_buffer,
+                hash_function,
+                partition_ids,
+                indices,
+            } => {
+                let arrays = evaluate_expressions_to_arrays(exprs.as_slice(), batch)?;
+                for v in indices.iter_mut() {
+                    v.clear();
+                }
+                if let Some(hash_function) = hash_function {
+                    let num_partitions = indices.len();
+                    partition_ids.clear();
+                    partition_ids.resize(batch.num_rows(), 0);
+                    hash_function.partition_rows(
+                        &arrays,
+                        num_partitions,
+                        partition_ids,
+                    )?;
+                    for (row, partition) in partition_ids.iter().enumerate() {
+                        let Some(rows) = indices.get_mut(*partition as usize) else {
+                            return exec_err!(
+                                "HashPartitionFunction returned partition {partition} \
+                                 of {num_partitions}"
+                            );
+                        };
+                        rows.push(row as u32);
+                    }
+                } else {
+                    hash_buffer.clear();
+                    hash_buffer.resize(batch.num_rows(), 0);
+                    create_hashes(
+                        &arrays,
+                        REPARTITION_RANDOM_STATE.random_state(),
+                        hash_buffer,
+                    )?;
+                    partition_reducer.partition_indices(hash_buffer, indices);
+                }
+            }
+            BatchPartitionerState::Range {
+                ordering,
+                router,
+                indices,
+            } => {
+                for v in indices.iter_mut() {
+                    v.clear();
+                }
+                if router.num_split_points() == 0 {
+                    indices[0].extend(0..batch.num_rows() as u32);
+                } else {
+                    let arrays = evaluate_expressions_to_arrays(
+                        ordering.iter().map(|e| &e.expr),
+                        batch,
+                    )?;
+                    router.route_indices(&arrays, indices)?;
+                }
+            }
+            BatchPartitionerState::RoundRobin { .. } => {}
+        }
+        // Finished building index-arrays for output partitions
+        timer.done();
+        Ok(())
     }
 
     // return the number of output partitions
@@ -2865,6 +2958,197 @@ mod tests {
             err.contains("Hash repartition requires at least one partition"),
             "actual: {err}"
         );
+    }
+
+    fn key_batch(keys: Vec<i64>) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(keys))]).unwrap()
+    }
+
+    fn test_timer() -> metrics::Time {
+        MetricBuilder::new(&ExecutionPlanMetricsSet::new()).subset_time("test", 0)
+    }
+
+    /// The keys of each output partition, as `partition` builds them.
+    fn partitioned_keys(
+        partitioner: &mut BatchPartitioner,
+        batch: &RecordBatch,
+        num_partitions: usize,
+    ) -> Vec<Vec<i64>> {
+        let mut keys = vec![vec![]; num_partitions];
+        partitioner
+            .partition(batch.clone(), |partition, batch| {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                keys[partition].extend(column.values().iter());
+                Ok(())
+            })
+            .unwrap();
+        keys
+    }
+
+    #[test]
+    fn hash_partition_indices_match_partition() -> Result<()> {
+        let batch = key_batch((0..1000).collect());
+        let exprs = vec![col("k", &batch.schema())?];
+        let mut partitioner =
+            BatchPartitioner::new_hash_partitioner(exprs.clone(), 7, test_timer())?;
+        let indices = partitioner.partition_indices(&batch)?.to_vec();
+        assert_eq!(indices.len(), 7);
+        assert_eq!(indices.iter().map(Vec::len).sum::<usize>(), 1000);
+
+        let mut fresh = BatchPartitioner::new_hash_partitioner(exprs, 7, test_timer())?;
+        let keys = partitioned_keys(&mut fresh, &batch, 7);
+        let from_indices: Vec<Vec<i64>> = indices
+            .iter()
+            .map(|rows| rows.iter().map(|r| *r as i64).collect())
+            .collect();
+        assert_eq!(keys, from_indices);
+        Ok(())
+    }
+
+    /// Sends each key to `key % num_partitions`, like a system whose placement
+    /// DataFusion has to match.
+    #[derive(Debug)]
+    struct KeyModulo;
+
+    impl HashPartitionFunction for KeyModulo {
+        fn partition_rows(
+            &self,
+            arrays: &[ArrayRef],
+            num_partitions: usize,
+            partitions: &mut [u32],
+        ) -> Result<()> {
+            let keys = arrays[0].as_any().downcast_ref::<Int64Array>().unwrap();
+            for (slot, key) in partitions.iter_mut().zip(keys.values()) {
+                *slot = key.rem_euclid(num_partitions as i64) as u32;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hash_partitioner_with_hash_function() -> Result<()> {
+        let batch = key_batch(vec![5, -3, 8, 0, 11, 4]);
+        let exprs = vec![col("k", &batch.schema())?];
+        let mut partitioner =
+            BatchPartitioner::new_hash_partitioner(exprs, 4, test_timer())?
+                .with_hash_function(Arc::new(KeyModulo))?;
+
+        assert_eq!(
+            partitioner.partition_indices(&batch)?,
+            &[vec![2, 3, 5], vec![0, 1], vec![], vec![4]]
+        );
+        assert_eq!(
+            partitioned_keys(&mut partitioner, &batch, 4),
+            vec![vec![8, 0, 4], vec![5, -3], vec![], vec![11]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn range_partition_indices_match_partition() -> Result<()> {
+        let batch = key_batch(vec![7, 1, 15, 3, 10, 20]);
+        let schema = batch.schema();
+        let ordering =
+            LexOrdering::new(vec![PhysicalSortExpr::new_default(col("k", &schema)?)])
+                .unwrap();
+        let split = |v: i64| SplitPoint::new(vec![ScalarValue::Int64(Some(v))]);
+
+        let two_splits =
+            RangePartitioning::try_new(ordering.clone(), vec![split(5), split(12)])?;
+        let mut partitioner = BatchPartitioner::try_new_range_partitioner(
+            &two_splits,
+            &schema,
+            test_timer(),
+        )?;
+        let indices = partitioner.partition_indices(&batch)?.to_vec();
+        let keys = partitioned_keys(&mut partitioner, &batch, 3);
+        assert_eq!(keys, vec![vec![1, 3], vec![7, 10], vec![15, 20]]);
+        let keys_at = |rows: &Vec<u32>| -> Vec<i64> {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            rows.iter().map(|r| column.value(*r as usize)).collect()
+        };
+        assert_eq!(indices.iter().map(keys_at).collect::<Vec<_>>(), keys);
+
+        let no_splits = RangePartitioning::try_new(ordering, vec![])?;
+        let mut partitioner = BatchPartitioner::try_new_range_partitioner(
+            &no_splits,
+            &schema,
+            test_timer(),
+        )?;
+        assert_eq!(
+            partitioner.partition_indices(&batch)?,
+            &[vec![0, 1, 2, 3, 4, 5]]
+        );
+        assert_eq!(
+            partitioner.partition_indices(&key_batch(vec![]))?,
+            &[Vec::<u32>::new()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partition_indices_of_empty_batch() -> Result<()> {
+        let batch = key_batch(vec![]);
+        let exprs = vec![col("k", &batch.schema())?];
+        let mut default =
+            BatchPartitioner::new_hash_partitioner(exprs.clone(), 3, test_timer())?;
+        assert!(default.partition_indices(&batch)?.iter().all(Vec::is_empty));
+        let mut custom = BatchPartitioner::new_hash_partitioner(exprs, 3, test_timer())?
+            .with_hash_function(Arc::new(KeyModulo))?;
+        assert!(custom.partition_indices(&batch)?.iter().all(Vec::is_empty));
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct OutOfRange;
+
+    impl HashPartitionFunction for OutOfRange {
+        fn partition_rows(
+            &self,
+            _arrays: &[ArrayRef],
+            num_partitions: usize,
+            partitions: &mut [u32],
+        ) -> Result<()> {
+            partitions.fill(num_partitions as u32);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hash_function_out_of_range_is_an_error() -> Result<()> {
+        let batch = key_batch(vec![1, 2]);
+        let exprs = vec![col("k", &batch.schema())?];
+        let mut partitioner =
+            BatchPartitioner::new_hash_partitioner(exprs, 3, test_timer())?
+                .with_hash_function(Arc::new(OutOfRange))?;
+        let err = partitioner
+            .partition_indices(&batch)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("returned partition 3 of 3"), "actual: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn round_robin_has_no_row_indices() -> Result<()> {
+        let mut partitioner =
+            BatchPartitioner::new_round_robin_partitioner(3, test_timer(), 0, 1);
+        assert!(partitioner.partition_indices(&key_batch(vec![1])).is_err());
+        assert!(
+            BatchPartitioner::new_round_robin_partitioner(3, test_timer(), 0, 1)
+                .with_hash_function(Arc::new(KeyModulo))
+                .is_err()
+        );
+        Ok(())
     }
 
     #[tokio::test]
