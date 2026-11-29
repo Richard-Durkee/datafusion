@@ -24,18 +24,25 @@
 //! `statement_end` record.
 //!
 //! A snapshot reads each counter separately, so values from different operators
-//! may be a few microseconds apart.
+//! may be a few microseconds apart. Times are in nanoseconds and only grow when a
+//! timer stops: joins add their build and probe time to `elapsed_compute` only
+//! when they finish. Partitions are counted from the start and end timestamps
+//! that [`BaselineMetrics`] records, so operators without them report 0. The
+//! recursive term of a recursive query is rebuilt on every iteration, so its
+//! sampled nodes stay at zero.
+//!
+//! [`BaselineMetrics`]: datafusion::physical_plan::metrics::BaselineMetrics
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use datafusion::common::instant::Instant;
 use datafusion::common::runtime::SpawnedTask;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::MetricValue;
 use parking_lot::Mutex;
@@ -69,9 +76,47 @@ impl MetricsSampler {
 
     /// Starts sampling `plan`, which is about to run `sql`. Call
     /// [`SamplingGuard::finish`] once the statement has completed.
-    pub fn start(&self, sql: &str, plan: Arc<dyn ExecutionPlan>) -> SamplingGuard {
-        let statement = self.statements.fetch_add(1, Ordering::Relaxed) + 1;
+    pub(crate) fn start(&self, sql: &str, plan: Arc<dyn ExecutionPlan>) -> SamplingGuard {
+        let statement = self.write_start(sql);
         let started = Instant::now();
+        let closed = Arc::new(AtomicBool::new(false));
+        let out = Arc::clone(&self.out);
+        let sampled = Arc::clone(&plan);
+        let task_closed = Arc::clone(&closed);
+        let interval = self.interval;
+        let task = SpawnedTask::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await; // the first tick completes immediately
+            loop {
+                ticker.tick().await;
+                write_snapshot(
+                    &out,
+                    statement,
+                    started,
+                    sampled.as_ref(),
+                    Some(&task_closed),
+                );
+            }
+        });
+        SamplingGuard {
+            out: Arc::clone(&self.out),
+            statement,
+            started,
+            plan,
+            closed,
+            task: Some(task),
+        }
+    }
+
+    /// Records a statement that failed before it had a physical plan to sample.
+    pub(crate) fn record_failed(&self, sql: &str, error: &DataFusionError) {
+        let statement = self.write_start(sql);
+        write_end(&self.out, statement, 0.0, "error", Some(&error.to_string()));
+    }
+
+    fn write_start(&self, sql: &str) -> u64 {
+        let statement = self.statements.fetch_add(1, Ordering::Relaxed) + 1;
         write_record(
             &self.out,
             &json!({
@@ -81,60 +126,92 @@ impl MetricsSampler {
                 "sql": sql,
             }),
         );
-        let out = Arc::clone(&self.out);
-        let sampled = Arc::clone(&plan);
-        let interval = self.interval;
-        let task = SpawnedTask::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            ticker.tick().await; // the first tick completes immediately
-            loop {
-                ticker.tick().await;
-                write_snapshot(&out, statement, started, sampled.as_ref());
-            }
-        });
-        SamplingGuard {
-            out: Arc::clone(&self.out),
-            statement,
-            started,
-            plan,
-            task: Some(task),
-        }
+        statement
     }
 }
 
-/// Stops sampling a statement and writes its final records.
-pub struct SamplingGuard {
+/// Stops sampling a statement and writes its final records. Dropping it
+/// without calling [`Self::finish`], as when the statement is cancelled,
+/// records the statement as cancelled.
+pub(crate) struct SamplingGuard {
     out: Arc<Mutex<BufWriter<File>>>,
     statement: u64,
     started: Instant,
     plan: Arc<dyn ExecutionPlan>,
+    /// Set under the output lock, so the sampling task can't write a snapshot
+    /// after the statement's end record even if its abort hasn't landed yet.
+    closed: Arc<AtomicBool>,
     task: Option<SpawnedTask<()>>,
 }
 
 impl SamplingGuard {
     /// Writes a final snapshot and the statement's outcome.
-    pub fn finish<T>(mut self, result: &Result<T>) {
-        self.stop();
-        write_snapshot(&self.out, self.statement, self.started, self.plan.as_ref());
-        let mut end = json!({
-            "type": "statement_end",
-            "statement": self.statement,
-            "ts_ms": now_ms(),
-            "elapsed_ms": self.started.elapsed().as_secs_f64() * 1000.0,
-            "status": if result.is_ok() { "ok" } else { "error" },
-        });
-        if let Err(e) = result {
-            end["error"] = Value::String(e.to_string());
-        }
-        write_record(&self.out, &end);
-        let _ = self.out.lock().flush();
+    pub(crate) fn finish<T>(mut self, result: &Result<T>) {
+        self.close();
+        write_snapshot(
+            &self.out,
+            self.statement,
+            self.started,
+            self.plan.as_ref(),
+            None,
+        );
+        let error = result.as_ref().err().map(|e| e.to_string());
+        let status = if result.is_ok() { "ok" } else { "error" };
+        write_end(
+            &self.out,
+            self.statement,
+            self.elapsed_ms(),
+            status,
+            error.as_deref(),
+        );
     }
 
-    /// Dropping the task aborts it.
-    fn stop(&mut self) {
+    fn close(&mut self) {
+        {
+            let _out = self.out.lock();
+            self.closed.store(true, Ordering::Relaxed);
+        }
         self.task.take();
     }
+
+    fn elapsed_ms(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
+impl Drop for SamplingGuard {
+    fn drop(&mut self) {
+        if self.task.is_some() {
+            self.close();
+            write_end(
+                &self.out,
+                self.statement,
+                self.elapsed_ms(),
+                "cancelled",
+                None,
+            );
+        }
+    }
+}
+
+fn write_end(
+    out: &Mutex<BufWriter<File>>,
+    statement: u64,
+    elapsed_ms: f64,
+    status: &str,
+    error: Option<&str>,
+) {
+    let mut end = json!({
+        "type": "statement_end",
+        "statement": statement,
+        "ts_ms": now_ms(),
+        "elapsed_ms": elapsed_ms,
+        "status": status,
+    });
+    if let Some(error) = error {
+        end["error"] = Value::String(error.to_string());
+    }
+    write_record(out, &end);
 }
 
 fn now_ms() -> f64 {
@@ -145,10 +222,17 @@ fn now_ms() -> f64 {
 }
 
 fn write_record(out: &Mutex<BufWriter<File>>, record: &Value) {
-    let mut out = out.lock();
-    // A full disk must not fail the query; the file is diagnostic output.
-    let _ = serde_json::to_writer(&mut *out, record);
-    let _ = out.write_all(b"\n");
+    write_locked(&mut out.lock(), record);
+}
+
+/// Serializes first so a failed write can't leave half a record in the file.
+/// A full disk must not fail the query; the file is diagnostic output.
+fn write_locked(out: &mut BufWriter<File>, record: &Value) {
+    if let Ok(mut line) = serde_json::to_vec(record) {
+        line.push(b'\n');
+        let _ = out.write_all(&line);
+        let _ = out.flush();
+    }
 }
 
 fn write_snapshot(
@@ -156,20 +240,22 @@ fn write_snapshot(
     statement: u64,
     started: Instant,
     plan: &dyn ExecutionPlan,
+    closed: Option<&AtomicBool>,
 ) {
     let mut nodes = Vec::new();
     collect_nodes(plan, None, &mut nodes);
-    write_record(
-        out,
-        &json!({
-            "type": "snapshot",
-            "statement": statement,
-            "ts_ms": now_ms(),
-            "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
-            "nodes": nodes,
-        }),
-    );
-    let _ = out.lock().flush();
+    let record = json!({
+        "type": "snapshot",
+        "statement": statement,
+        "ts_ms": now_ms(),
+        "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+        "nodes": nodes,
+    });
+    let mut out = out.lock();
+    if closed.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return;
+    }
+    write_locked(&mut out, &record);
 }
 
 /// Depth-first, so a node's id is its position in the plan's display order.
@@ -250,7 +336,7 @@ mod tests {
             rows += batch?.num_rows();
         }
         assert_eq!(rows, 7);
-        guard.finish(&Ok::<(), datafusion::error::DataFusionError>(()));
+        guard.finish(&Ok::<(), DataFusionError>(()));
 
         let records: Vec<Value> = std::fs::read_to_string(&path)?
             .lines()
@@ -276,6 +362,74 @@ mod tests {
         Ok(())
     }
 
+    /// No snapshot may follow its statement's end record, even when the
+    /// sampling task is mid-write on another worker as the statement ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_snapshot_after_statement_end() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .join(format!("dfcli-metrics-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("metrics.jsonl");
+        let sampler = MetricsSampler::try_new(&path, Duration::from_millis(1))?;
+        let ctx = SessionContext::new();
+        let sql =
+            "SELECT v % 13, count(*) FROM generate_series(1, 300000) AS t(v) GROUP BY 1";
+        for _ in 0..60 {
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let guard = sampler.start(sql, Arc::clone(&plan));
+            let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await;
+            guard.finish(&batches);
+        }
+        let mut ended = std::collections::HashSet::new();
+        for line in std::fs::read_to_string(&path)?.lines() {
+            let r: Value = serde_json::from_str(line).unwrap();
+            let statement = r["statement"].as_u64().unwrap();
+            if r["type"] == "snapshot" {
+                assert!(!ended.contains(&statement), "snapshot after end: {line}");
+            }
+            if r["type"] == "statement_end" {
+                ended.insert(statement);
+            }
+        }
+        assert_eq!(ended.len(), 60);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_guard_records_cancelled() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .join(format!("dfcli-metrics-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("metrics.jsonl");
+        let sampler = MetricsSampler::try_new(&path, Duration::from_millis(50))?;
+        let ctx = SessionContext::new();
+        let plan = ctx.sql("SELECT 1").await?.create_physical_plan().await?;
+        drop(sampler.start("SELECT 1", plan));
+        sampler.record_failed(
+            "SELECT * FROM nosuch",
+            &DataFusionError::Plan("table not found".to_string()),
+        );
+        let records: Vec<Value> = std::fs::read_to_string(&path)?
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ends: Vec<&Value> = records
+            .iter()
+            .filter(|r| r["type"] == "statement_end")
+            .collect();
+        assert_eq!(ends[0]["status"], "cancelled");
+        assert_eq!(ends[1]["status"], "error");
+        assert!(
+            ends[1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("table not found")
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn records_errors() -> Result<()> {
         let dir = std::env::temp_dir()
@@ -286,9 +440,9 @@ mod tests {
         let ctx = SessionContext::new();
         let plan = ctx.sql("SELECT 1").await?.create_physical_plan().await?;
         let guard = sampler.start("SELECT 1", plan);
-        guard.finish(&Err::<(), _>(
-            datafusion::error::DataFusionError::Execution("boom".to_string()),
-        ));
+        guard.finish(&Err::<(), _>(DataFusionError::Execution(
+            "boom".to_string(),
+        )));
         let text = std::fs::read_to_string(&path)?;
         let end: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
         assert_eq!(end["status"], "error");

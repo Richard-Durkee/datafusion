@@ -248,10 +248,17 @@ impl StatementExecutor {
         print_options: &PrintOptions,
     ) -> Result<()> {
         let now = Instant::now();
-        let sql = self.statement.to_string();
+        let sampler = print_options.metrics_sampler.clone();
+        let sql = sampler.as_ref().map(|_| self.statement.to_string());
+        let record_failure = |e: &DataFusionError| {
+            if let (Some(sampler), Some(sql)) = (&sampler, &sql) {
+                sampler.record_failed(sql, e);
+            }
+        };
         let (df, adjusted) = self
             .create_and_execute_logical_plan(ctx, print_options)
-            .await?;
+            .await
+            .inspect_err(record_failure)?;
         let (print_options, table_options) = adjusted.into_options();
         let df = if table_options.explain_format == Some(ExplainFormat::Tree)
             && print_options.format == PrintFormat::Table
@@ -276,11 +283,14 @@ impl StatementExecutor {
         } else {
             df
         };
-        let physical_plan = df.create_physical_plan().await?;
-        let sampling = print_options
-            .metrics_sampler
+        let physical_plan = df
+            .create_physical_plan()
+            .await
+            .inspect_err(record_failure)?;
+        let sampling = sampler
             .as_ref()
-            .map(|sampler| sampler.start(&sql, Arc::clone(&physical_plan)));
+            .zip(sql.as_deref())
+            .map(|(sampler, sql)| sampler.start(sql, Arc::clone(&physical_plan)));
         let result = Self::run_physical_plan(
             ctx,
             &print_options,

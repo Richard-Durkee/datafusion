@@ -46,6 +46,10 @@ Options:
       --object-store-profiling <OBJECT_STORE_PROFILING>
           Specify the default object_store_profiling mode, defaults to 'disabled'.
           [possible values: disabled, summary, trace] [default: Disabled]
+      --metrics-file <METRICS_FILE>
+          Write snapshots of each statement's operator metrics, taken while it runs, to this file as JSON Lines
+      --metrics-interval-ms <METRICS_INTERVAL_MS>
+          Interval between metrics snapshots in milliseconds, used with --metrics-file [default: 100]
   -h, --help
           Print help
   -V, --version
