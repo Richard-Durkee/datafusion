@@ -118,6 +118,7 @@
 //! ```
 pub mod bytes;
 pub mod common;
+mod composed;
 pub mod logical_plan;
 pub mod physical_plan;
 

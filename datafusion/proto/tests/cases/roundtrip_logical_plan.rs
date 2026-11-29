@@ -38,7 +38,9 @@ use datafusion::datasource::empty::EmptyTable;
 use datafusion::datasource::file_format::arrow::ArrowFormatFactory;
 use datafusion::datasource::file_format::csv::CsvFormatFactory;
 use datafusion::datasource::file_format::parquet::ParquetFormatFactory;
-use datafusion::datasource::file_format::{DefaultFileType, format_as_file_type};
+use datafusion::datasource::file_format::{
+    DefaultFileType, FileFormatFactory, format_as_file_type,
+};
 use datafusion::execution::FunctionRegistry;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::functions_aggregate::count::count_udaf;
@@ -104,7 +106,8 @@ use datafusion_proto::logical_plan::file_formats::{
 };
 use datafusion_proto::logical_plan::to_proto::serialize_expr;
 use datafusion_proto::logical_plan::{
-    DefaultLogicalExtensionCodec, LogicalExtensionCodec, from_proto,
+    ComposedLogicalExtensionCodec, DefaultLogicalExtensionCodec, LogicalExtensionCodec,
+    from_proto,
 };
 use datafusion_proto::protobuf;
 
@@ -4137,5 +4140,132 @@ async fn roundtrip_range_partitioning_desc_nulls_last() -> Result<()> {
     let bytes = logical_plan_to_bytes(&plan)?;
     let logical_round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
     assert_eq!(format!("{plan:?}"), format!("{logical_round_trip:?}"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_custom_tables_through_composed_codec() -> Result<()> {
+    let mut table_factories: HashMap<String, Arc<dyn TableProviderFactory>> =
+        HashMap::new();
+    table_factories.insert("TESTTABLE".to_string(), Arc::new(TestTableFactory {}));
+    let mut state = SessionStateBuilder::new().with_default_features().build();
+    *state.table_factories_mut() = table_factories;
+    let ctx = SessionContext::new_with_state(state);
+    ctx.sql("CREATE EXTERNAL TABLE t STORED AS testtable LOCATION 's3://bucket/t';")
+        .await?;
+
+    // The table's codec is second, behind one that rejects it.
+    let codec = ComposedLogicalExtensionCodec::new(vec![
+        Arc::new(UDFExtensionCodec),
+        Arc::new(TestTableProviderCodec {}),
+    ]);
+    let scan = ctx.table("t").await?.into_optimized_plan()?;
+    let bytes = logical_plan_to_bytes_with_extension_codec(&scan, &codec)?;
+    let round_trip =
+        logical_plan_from_bytes_with_extension_codec(&bytes, &ctx.task_ctx(), &codec)?;
+    assert_eq!(format!("{scan:?}"), format!("{round_trip:?}"));
+    Ok(())
+}
+
+#[test]
+fn roundtrip_udfs_through_composed_codec() {
+    // The functions' codec is second, behind one that writes no payload for
+    // them.
+    let codec = ComposedLogicalExtensionCodec::new(vec![
+        Arc::new(TestTableProviderCodec {}),
+        Arc::new(UDFExtensionCodec),
+    ]);
+    let ctx = SessionContext::new();
+    for expr in [
+        ScalarUDF::from(MyRegexUdf::new(".*".to_owned())).call(vec!["foo".lit()]),
+        AggregateUDF::from(MyAggregateUDF::new("DataFusion".to_owned()))
+            .call(vec![42.lit()]),
+    ] {
+        let proto = serialize_expr(&expr, &codec).expect("serialize expr");
+        let round_trip = from_proto::parse_expr(&proto, ctx.task_ctx().as_ref(), &codec)
+            .expect("parse expr");
+        assert_eq!(format!("{expr:?}"), format!("{round_trip:?}"));
+    }
+
+    // A function no codec writes a payload for still goes by name.
+    let codec = ComposedLogicalExtensionCodec::new(vec![
+        Arc::new(TestTableProviderCodec {}),
+        Arc::new(DefaultLogicalExtensionCodec {}),
+    ]);
+    let expr = abs(col("a"));
+    let proto = serialize_expr(&expr, &codec).expect("serialize expr");
+    let round_trip = from_proto::parse_expr(&proto, ctx.task_ctx().as_ref(), &codec)
+        .expect("parse expr");
+    assert_eq!(format!("{expr:?}"), format!("{round_trip:?}"));
+}
+
+#[tokio::test]
+async fn roundtrip_copy_to_through_composed_codec() -> Result<()> {
+    let ctx = SessionContext::new();
+    let input = Arc::new(create_csv_scan(&ctx).await?);
+    let copy_through = |codecs: Vec<Arc<dyn LogicalExtensionCodec>>,
+                        format: Arc<dyn FileFormatFactory>|
+     -> Result<String> {
+        let plan = LogicalPlan::Copy(CopyTo::new(
+            Arc::clone(&input),
+            "out".to_string(),
+            vec![],
+            format_as_file_type(format),
+            Default::default(),
+        ));
+        let codec = ComposedLogicalExtensionCodec::new(codecs);
+        let bytes = logical_plan_to_bytes_with_extension_codec(&plan, &codec)?;
+        let LogicalPlan::Copy(copy_to) = logical_plan_from_bytes_with_extension_codec(
+            &bytes,
+            &ctx.task_ctx(),
+            &codec,
+        )?
+        else {
+            panic!("expected a COPY plan");
+        };
+        let ext = copy_to.file_type.get_ext();
+        // Formats with options must keep them.
+        if let Some(csv) = copy_to
+            .file_type
+            .as_any()
+            .downcast_ref::<DefaultFileType>()
+            .and_then(|t| t.as_format_factory().downcast_ref::<CsvFormatFactory>())
+        {
+            assert_eq!(csv.options.as_ref().unwrap().has_header, Some(true));
+        }
+        Ok(ext)
+    };
+    let csv = || Arc::new(CsvLogicalExtensionCodec {}) as Arc<dyn LogicalExtensionCodec>;
+    let arrow =
+        || Arc::new(ArrowLogicalExtensionCodec {}) as Arc<dyn LogicalExtensionCodec>;
+    let csv_options = datafusion_common::config::CsvOptions {
+        has_header: Some(true),
+        ..Default::default()
+    };
+    let csv_format = || Arc::new(CsvFormatFactory::new_with_options(csv_options.clone()));
+
+    // The Arrow codec accepts any format, writes no payload, and reads any
+    // payload as Arrow. The CSV codec rejects other formats and always writes
+    // its options.
+    assert_eq!(
+        copy_through(vec![csv(), arrow()], Arc::new(ArrowFormatFactory::new()))?,
+        "arrow"
+    );
+    assert_eq!(copy_through(vec![csv(), arrow()], csv_format())?, "csv");
+    assert_eq!(copy_through(vec![arrow(), csv()], csv_format())?, "csv");
+    // A codec that keeps the trait's default for file formats accepts any
+    // format and writes no payload, but can't decode one.
+    assert_eq!(
+        copy_through(
+            vec![Arc::new(UDFExtensionCodec), arrow()],
+            Arc::new(ArrowFormatFactory::new())
+        )?,
+        "arrow"
+    );
+    // No codec here can read JSON back, so encoding fails rather than send it
+    // as Arrow.
+    assert!(
+        copy_through(vec![arrow(), csv()], Arc::new(JsonFormatFactory::new())).is_err()
+    );
     Ok(())
 }

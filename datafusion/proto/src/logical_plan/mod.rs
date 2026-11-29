@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::composed;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -207,6 +208,167 @@ pub trait LogicalExtensionCodec: Debug + Send + Sync + std::any::Any {
 
     fn try_encode_udwf(&self, _node: &WindowUDF, _buf: &mut Vec<u8>) -> Result<()> {
         Ok(())
+    }
+}
+
+/// A [`LogicalExtensionCodec`] that combines several codecs, such as one per
+/// table format or extension crate.
+///
+/// Plan nodes and table providers go to the first codec that encodes them.
+/// Functions go to the first codec that writes a payload for them, since
+/// codecs return `Ok` with no payload for functions they don't know; with no
+/// payload they are decoded by name. File formats also prefer the first codec
+/// that writes a payload; otherwise they go to a codec that accepts them and
+/// reads an empty payload back as the same format, or failing that one that
+/// can't read an empty payload without the session. If no codec qualifies,
+/// encoding fails instead of guessing.
+/// The payload records the codec's position, so the decoding side must compose
+/// the same codecs in the same order. Add new codecs at the end.
+///
+/// This is the logical counterpart of
+/// [`ComposedPhysicalExtensionCodec`](crate::physical_plan::ComposedPhysicalExtensionCodec).
+#[derive(Debug)]
+pub struct ComposedLogicalExtensionCodec {
+    codecs: Vec<Arc<dyn LogicalExtensionCodec>>,
+}
+
+impl ComposedLogicalExtensionCodec {
+    pub fn new(codecs: Vec<Arc<dyn LogicalExtensionCodec>>) -> Self {
+        Self { codecs }
+    }
+}
+
+impl LogicalExtensionCodec for ComposedLogicalExtensionCodec {
+    fn try_decode(
+        &self,
+        buf: &[u8],
+        inputs: &[LogicalPlan],
+        ctx: &TaskContext,
+    ) -> Result<Extension> {
+        composed::decode_at(&self.codecs, buf, |codec, data| {
+            codec.try_decode(data, inputs, ctx)
+        })
+    }
+
+    fn try_encode(&self, node: &Extension, buf: &mut Vec<u8>) -> Result<()> {
+        composed::encode_first(&self.codecs, buf, |codec, data| {
+            codec.try_encode(node, data)
+        })
+    }
+
+    fn try_decode_table_provider(
+        &self,
+        buf: &[u8],
+        table_ref: &TableReference,
+        schema: SchemaRef,
+        ctx: &TaskContext,
+    ) -> Result<Arc<dyn TableProvider>> {
+        composed::decode_at(&self.codecs, buf, |codec, data| {
+            codec.try_decode_table_provider(data, table_ref, schema, ctx)
+        })
+    }
+
+    fn try_encode_table_provider(
+        &self,
+        table_ref: &TableReference,
+        node: Arc<dyn TableProvider>,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        composed::encode_first(&self.codecs, buf, |codec, data| {
+            codec.try_encode_table_provider(table_ref, Arc::clone(&node), data)
+        })
+    }
+
+    fn try_decode_file_format(
+        &self,
+        buf: &[u8],
+        ctx: &TaskContext,
+    ) -> Result<Arc<dyn FileFormatFactory>> {
+        composed::decode_at(&self.codecs, buf, |codec, data| {
+            codec.try_decode_file_format(data, ctx)
+        })
+    }
+
+    fn try_encode_file_format(
+        &self,
+        buf: &mut Vec<u8>,
+        node: Arc<dyn FileFormatFactory>,
+    ) -> Result<()> {
+        let ext = node.get_ext();
+        composed::encode_file_format(
+            &self.codecs,
+            buf,
+            |codec, data| codec.try_encode_file_format(data, Arc::clone(&node)),
+            |codec| match codec.try_decode_file_format(&[], &TaskContext::default()) {
+                Ok(format) if format.get_ext() == ext => composed::EmptyDecode::Same,
+                Ok(_) => composed::EmptyDecode::Other,
+                Err(e)
+                    if matches!(
+                        e.find_root(),
+                        datafusion_common::DataFusionError::NotImplemented(_)
+                    ) =>
+                {
+                    composed::EmptyDecode::NotImplemented
+                }
+                Err(_) => composed::EmptyDecode::Error,
+            },
+        )
+    }
+
+    fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        composed::decode_payload(&self.codecs, buf, |codec, data| {
+            codec.try_decode_udf(name, data)
+        })
+    }
+
+    fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        composed::encode_payload(&self.codecs, buf, |codec, data| {
+            codec.try_encode_udf(node, data)
+        })
+    }
+
+    fn try_decode_higher_order_function(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<HigherOrderUDF>> {
+        composed::decode_payload(&self.codecs, buf, |codec, data| {
+            codec.try_decode_higher_order_function(name, data)
+        })
+    }
+
+    fn try_encode_higher_order_function(
+        &self,
+        node: &HigherOrderUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        composed::encode_payload(&self.codecs, buf, |codec, data| {
+            codec.try_encode_higher_order_function(node, data)
+        })
+    }
+
+    fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
+        composed::decode_payload(&self.codecs, buf, |codec, data| {
+            codec.try_decode_udaf(name, data)
+        })
+    }
+
+    fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
+        composed::encode_payload(&self.codecs, buf, |codec, data| {
+            codec.try_encode_udaf(node, data)
+        })
+    }
+
+    fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
+        composed::decode_payload(&self.codecs, buf, |codec, data| {
+            codec.try_decode_udwf(name, data)
+        })
+    }
+
+    fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
+        composed::encode_payload(&self.codecs, buf, |codec, data| {
+            codec.try_encode_udwf(node, data)
+        })
     }
 }
 
