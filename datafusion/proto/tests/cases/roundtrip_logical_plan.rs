@@ -644,7 +644,9 @@ async fn roundtrip_logical_plan_limit_skip() -> Result<()> {
 }
 
 /// A listing scan in the Avro format decodes when the `avro` feature is
-/// enabled, and returns an error rather than panicking when it is not.
+/// enabled, and returns an error rather than panicking when it is not. A
+/// message without a compression field, as older versions send, decodes as
+/// uncompressed.
 #[tokio::test]
 async fn listing_scan_avro_format_decode() -> Result<()> {
     let ctx = SessionContext::new();
@@ -660,13 +662,15 @@ async fn listing_scan_avro_format_decode() -> Result<()> {
     else {
         unreachable!("expected a ListingScan")
     };
-    scan.file_format_type = Some(
-        protobuf::listing_table_scan_node::FileFormatType::Avro(protobuf::AvroFormat {}),
-    );
+    scan.file_format_type =
+        Some(protobuf::listing_table_scan_node::FileFormatType::Avro(
+            protobuf::AvroFormat::default(),
+        ));
 
     let result = logical_plan_from_bytes(&node.encode_to_vec(), &ctx.task_ctx());
     #[cfg(feature = "avro")]
     {
+        use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
         use datafusion_catalog::default_table_source::source_as_provider;
         use datafusion_datasource_avro::file_format::AvroFormat;
 
@@ -677,7 +681,12 @@ async fn listing_scan_avro_format_decode() -> Result<()> {
         let listing_table = provider
             .downcast_ref::<ListingTable>()
             .expect("expected a ListingTable");
-        assert!(listing_table.options().format.is::<AvroFormat>());
+        let format = &listing_table.options().format;
+        assert!(format.is::<AvroFormat>());
+        assert_eq!(
+            format.compression_type(),
+            Some(FileCompressionType::UNCOMPRESSED)
+        );
     }
     #[cfg(not(feature = "avro"))]
     datafusion_common::assert_contains!(
@@ -685,6 +694,40 @@ async fn listing_scan_avro_format_decode() -> Result<()> {
         "`avro` feature is not enabled"
     );
 
+    Ok(())
+}
+
+/// The whole-file compression of an Avro listing scan survives a round trip.
+#[cfg(feature = "avro")]
+#[tokio::test]
+async fn roundtrip_listing_scan_avro_compression() -> Result<()> {
+    use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+    use datafusion_catalog::default_table_source::source_as_provider;
+    use datafusion_datasource_avro::file_format::AvroFormat;
+
+    let ctx = SessionContext::new();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+    let format =
+        AvroFormat::default().with_file_compression_type(FileCompressionType::ZSTD);
+    let config = ListingTableConfig::new(ListingTableUrl::parse("/tmp/avro_zstd/")?)
+        .with_listing_options(ListingOptions::new(Arc::new(format)))
+        .with_schema(schema);
+    ctx.register_table("t1", Arc::new(ListingTable::try_new(config)?))?;
+    let plan = ctx.table("t1").await?.into_optimized_plan()?;
+
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let LogicalPlan::TableScan(scan) = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?
+    else {
+        unreachable!("expected a TableScan");
+    };
+    let provider = source_as_provider(&scan.source)?;
+    let listing_table = provider
+        .downcast_ref::<ListingTable>()
+        .expect("expected a ListingTable");
+    assert_eq!(
+        listing_table.options().format.compression_type(),
+        Some(FileCompressionType::ZSTD)
+    );
     Ok(())
 }
 

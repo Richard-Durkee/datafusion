@@ -417,6 +417,11 @@ pub struct AvroReadOptions<'a> {
     pub file_extension: &'a str,
     /// Partition Columns
     pub table_partition_cols: Vec<(String, DataType)>,
+    /// Compression of the whole file, such as `.avro.zst`. Defaults to
+    /// [`FileCompressionType::UNCOMPRESSED`]. This is separate from the codec an
+    /// Avro file uses for its own blocks, which is always supported. Set
+    /// `file_extension` to match, e.g. `.avro.zst`, or no files are listed.
+    pub file_compression_type: FileCompressionType,
 }
 
 impl Default for AvroReadOptions<'_> {
@@ -425,6 +430,7 @@ impl Default for AvroReadOptions<'_> {
             schema: None,
             file_extension: DEFAULT_AVRO_EXTENSION,
             table_partition_cols: vec![],
+            file_compression_type: FileCompressionType::UNCOMPRESSED,
         }
     }
 }
@@ -442,6 +448,15 @@ impl<'a> AvroReadOptions<'a> {
     /// Specify schema to use for AVRO read
     pub fn schema(mut self, schema: &'a Schema) -> Self {
         self.schema = Some(schema);
+        self
+    }
+
+    /// Specify the compression of the whole file
+    pub fn file_compression_type(
+        mut self,
+        file_compression_type: FileCompressionType,
+    ) -> Self {
+        self.file_compression_type = file_compression_type;
         self
     }
 }
@@ -788,7 +803,8 @@ impl ReadOptions<'_> for AvroReadOptions<'_> {
         _config: &SessionConfig,
         _table_options: TableOptions,
     ) -> ListingOptions {
-        let file_format = AvroFormat;
+        let file_format =
+            AvroFormat::default().with_file_compression_type(self.file_compression_type);
 
         ListingOptions::new(Arc::new(file_format))
             .with_file_extension(self.file_extension)

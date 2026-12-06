@@ -17,9 +17,7 @@ use arrow_avro::errors::AvroError;
 use arrow_avro::writer::format::AvroOcfFormat;
 use arrow_avro::writer::{AvroWriter, WriterBuilder};
 use datafusion_common::GetExt;
-use datafusion_common::internal_err;
 use datafusion_common::not_impl_err;
-use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{DEFAULT_AVRO_EXTENSION, Diagnostic};
 use datafusion_common::{DataFusionError, Result, Statistics, internal_datafusion_err};
 use datafusion_common_runtime::{JoinSet, SpawnedTask};
@@ -27,7 +25,7 @@ use datafusion_datasource::display::FileGroupDisplay;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_format::{FileFormat, FileFormatFactory};
-use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::file_sink_config::{FileSink, FileSinkConfig};
 use datafusion_datasource::sink::{DataSink, DataSinkExec};
 use datafusion_datasource::source::DataSourceExec;
@@ -42,6 +40,7 @@ use datafusion_physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use datafusion_session::Session;
 
 use async_trait::async_trait;
+use bytes::Buf;
 use object_store::{GetResultPayload, ObjectMeta, ObjectStore, ObjectStoreExt};
 use tokio::io::AsyncWriteExt;
 
@@ -67,13 +66,17 @@ impl FileFormatFactory for AvroFormatFactory {
     fn create(
         &self,
         _state: &dyn Session,
-        _format_options: &HashMap<String, String>,
+        format_options: &HashMap<String, String>,
     ) -> Result<Arc<dyn FileFormat>> {
-        Ok(Arc::new(AvroFormat))
+        let mut format = AvroFormat::default();
+        if let Some(compression) = format_options.get("format.compression") {
+            format = format.with_file_compression_type(compression.parse()?);
+        }
+        Ok(Arc::new(format))
     }
 
     fn default(&self) -> Arc<dyn FileFormat> {
-        Arc::new(AvroFormat)
+        Arc::new(AvroFormat::default())
     }
 }
 
@@ -91,8 +94,31 @@ impl GetExt for AvroFormatFactory {
 }
 
 /// Avro [`FileFormat`] implementation.
-#[derive(Default, Debug)]
-pub struct AvroFormat;
+#[derive(Debug)]
+pub struct AvroFormat {
+    file_compression_type: FileCompressionType,
+}
+
+impl Default for AvroFormat {
+    fn default() -> Self {
+        Self {
+            file_compression_type: FileCompressionType::UNCOMPRESSED,
+        }
+    }
+}
+
+impl AvroFormat {
+    /// Sets the compression applied to whole Avro files, such as
+    /// `data.avro.zst`. This is separate from the codec an Avro file uses for
+    /// its own blocks, which the reader handles on its own.
+    pub fn with_file_compression_type(
+        mut self,
+        file_compression_type: FileCompressionType,
+    ) -> Self {
+        self.file_compression_type = file_compression_type;
+        self
+    }
+}
 
 #[async_trait]
 impl FileFormat for AvroFormat {
@@ -104,15 +130,15 @@ impl FileFormat for AvroFormat {
         &self,
         file_compression_type: &FileCompressionType,
     ) -> Result<String> {
-        let ext = self.get_ext();
-        match file_compression_type.get_variant() {
-            CompressionTypeVariant::UNCOMPRESSED => Ok(ext),
-            _ => internal_err!("Avro FileFormat does not support compression."),
-        }
+        Ok(format!(
+            "{}{}",
+            self.get_ext(),
+            file_compression_type.get_ext()
+        ))
     }
 
     fn compression_type(&self) -> Option<FileCompressionType> {
-        None
+        Some(self.file_compression_type)
     }
 
     async fn infer_schema(
@@ -125,13 +151,15 @@ impl FileFormat for AvroFormat {
         for object in objects {
             let r = store.as_ref().get(&object.location).await?;
             let schema = match r.payload {
-                GetResultPayload::File(mut file, _) => {
-                    read_avro_schema_from_reader(&mut file)?
-                }
+                GetResultPayload::File(file, _) => read_avro_schema_from_reader(
+                    &mut self.file_compression_type.convert_read(file)?,
+                )?,
                 GetResultPayload::Stream(_) => {
                     // TODO: Fetching entire file to get schema is potentially wasteful
                     let data = r.bytes().await?;
-                    read_avro_schema_from_reader(&mut data.as_ref())?
+                    read_avro_schema_from_reader(
+                        &mut self.file_compression_type.convert_read(data.reader())?,
+                    )?
                 }
             };
             schemas.push(schema);
@@ -155,6 +183,9 @@ impl FileFormat for AvroFormat {
         _state: &dyn Session,
         conf: FileScanConfig,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let conf = FileScanConfigBuilder::from(conf)
+            .with_file_compression_type(self.file_compression_type)
+            .build();
         Ok(DataSourceExec::from_data_source(conf))
     }
 
@@ -169,7 +200,7 @@ impl FileFormat for AvroFormat {
             return not_impl_err!("Overwrites are not implemented yet for Avro format");
         }
 
-        let sink = Arc::new(AvroFileSink::new(conf));
+        let sink = Arc::new(AvroFileSink::new(conf, self.file_compression_type));
 
         Ok(Arc::new(DataSinkExec::new(input, sink, order_requirements)) as _)
     }
@@ -185,11 +216,15 @@ impl FileFormat for AvroFormat {
 /// Implements [`FileSink`] for Avro Object Container Files
 struct AvroFileSink {
     config: FileSinkConfig,
+    file_compression_type: FileCompressionType,
 }
 
 impl AvroFileSink {
-    fn new(config: FileSinkConfig) -> Self {
-        Self { config }
+    fn new(config: FileSinkConfig, file_compression_type: FileCompressionType) -> Self {
+        Self {
+            config,
+            file_compression_type,
+        }
     }
 }
 
@@ -219,7 +254,7 @@ impl FileSink for AvroFileSink {
                         internal_datafusion_err!("Failed to create Avro writer: {e}")
                     })?;
             let mut object_store_writer = ObjectWriterBuilder::new(
-                FileCompressionType::UNCOMPRESSED,
+                self.file_compression_type,
                 &file_metadata.path,
                 Arc::clone(&object_store),
             )

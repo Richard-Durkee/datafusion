@@ -133,6 +133,42 @@ Plan with Metrics
 query error DataFusion error: Invalid or Unsupported Configuration: Format not explicitly set and unable to get file extension! Use STORED AS to define file format.
 EXPLAIN COPY source_table to 'test_files/scratch/copy_avro/no_format_specified';
 
+# Copy to compressed Avro files and read them back
+query I
+COPY source_table TO 'test_files/scratch/copy_avro/table_zstd/' STORED AS AVRO OPTIONS ('format.compression' 'zstd');
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE validate_avro_zstd STORED AS AVRO
+LOCATION 'test_files/scratch/copy_avro/table_zstd/' OPTIONS ('format.compression' 'zstd');
+
+query IT
+select * from validate_avro_zstd order by col1;
+----
+1 Foo
+2 Bar
+
+query I
+COPY source_table TO 'test_files/scratch/copy_avro/table.avro.bz2' STORED AS AVRO OPTIONS ('format.compression' 'bzip2');
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE validate_avro_bzip2 STORED AS AVRO
+LOCATION 'test_files/scratch/copy_avro/table.avro.bz2' OPTIONS ('format.compression' 'bzip2');
+
+query IT
+select * from validate_avro_bzip2 order by col1;
+----
+1 Foo
+2 Bar
+
+# Without the compression option the file is not valid Avro
+statement error
+CREATE EXTERNAL TABLE validate_avro_bzip2_plain STORED AS AVRO
+LOCATION 'test_files/scratch/copy_avro/table.avro.bz2';
+
 # The following test writes sufficient data to exceed `datasource::file_format::avro::BUFFER_FLUSH_BYTES`
 # so that we excercise the intermediate flush code path.
 statement ok

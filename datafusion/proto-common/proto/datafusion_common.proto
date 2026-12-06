@@ -36,7 +36,12 @@ message ParquetFormat {
   TableParquetOptions options = 2;
 }
 
-message AvroFormat {}
+message AvroFormat {
+  // Compression of the whole file, such as `.avro.zst`. Separate from the
+  // codec an Avro file uses for its own blocks. Absent means uncompressed,
+  // since the enum's zero value is GZIP.
+  optional CompressionTypeVariant compression = 1;
+}
 
 message NdJsonFormat {
   JsonOptions options = 1;

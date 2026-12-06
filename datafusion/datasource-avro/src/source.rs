@@ -103,12 +103,13 @@ impl FileSource for AvroSource {
     fn create_file_opener(
         &self,
         object_store: Arc<dyn ObjectStore>,
-        _base_config: &FileScanConfig,
+        base_config: &FileScanConfig,
         _partition: usize,
     ) -> Result<Arc<dyn FileOpener>> {
         let mut opener = Arc::new(private::AvroOpener {
             config: Arc::new(self.clone()),
             object_store,
+            file_compression_type: base_config.file_compression_type,
         }) as Arc<dyn FileOpener>;
         opener = ProjectionOpener::try_new(
             self.projection.clone(),
@@ -216,6 +217,7 @@ mod private {
     use std::io::Seek;
 
     use bytes::Buf;
+    use datafusion_datasource::file_compression_type::FileCompressionType;
     use datafusion_datasource::{PartitionedFile, file_stream::FileOpenFuture};
     use futures::StreamExt;
     use object_store::{GetResultPayload, ObjectStore, ObjectStoreExt};
@@ -223,6 +225,7 @@ mod private {
     pub struct AvroOpener {
         pub config: Arc<AvroSource>,
         pub object_store: Arc<dyn ObjectStore>,
+        pub file_compression_type: FileCompressionType,
     }
 
     impl FileOpener for AvroOpener {
@@ -230,6 +233,7 @@ mod private {
             let object_store = Arc::clone(&self.object_store);
             let config = Arc::clone(&self.config);
             let projected_file_schema = config.projected_file_schema();
+            let compression = self.file_compression_type;
 
             Ok(Box::pin(async move {
                 let r = object_store
@@ -239,15 +243,19 @@ mod private {
                     GetResultPayload::File(mut file, _) => {
                         // Probe the writer schema first so logical projected columns can be
                         // translated to the writer-schema ordinals expected by `arrow-avro`.
-                        let probe_reader =
-                            config.open(BufReader::new(file.try_clone()?), None)?;
+                        let probe_reader = config.open(
+                            BufReader::new(compression.convert_read(file.try_clone()?)?),
+                            None,
+                        )?;
                         let writer_projection = config.writer_projection_for_schema(
                             probe_reader.schema().as_ref(),
                             projected_file_schema.as_ref(),
                         );
                         file.rewind()?;
-                        let reader =
-                            config.open(BufReader::new(file), writer_projection)?;
+                        let reader = config.open(
+                            BufReader::new(compression.convert_read(file)?),
+                            writer_projection,
+                        )?;
                         let batch_adapter =
                             BatchAdapterFactory::new(Arc::clone(&projected_file_schema))
                                 .make_adapter(&reader.schema())?;
@@ -262,14 +270,20 @@ mod private {
                         let bytes = r.bytes().await?;
                         // As above, inspect the writer schema before constructing the real
                         // reader so `with_projection` can use writer-schema ordinals.
-                        let probe_reader =
-                            config.open(BufReader::new(bytes.clone().reader()), None)?;
+                        let probe_reader = config.open(
+                            BufReader::new(
+                                compression.convert_read(bytes.clone().reader())?,
+                            ),
+                            None,
+                        )?;
                         let writer_projection = config.writer_projection_for_schema(
                             probe_reader.schema().as_ref(),
                             projected_file_schema.as_ref(),
                         );
-                        let reader = config
-                            .open(BufReader::new(bytes.reader()), writer_projection)?;
+                        let reader = config.open(
+                            BufReader::new(compression.convert_read(bytes.reader())?),
+                            writer_projection,
+                        )?;
                         let batch_adapter =
                             BatchAdapterFactory::new(Arc::clone(&projected_file_schema))
                                 .make_adapter(&reader.schema())?;

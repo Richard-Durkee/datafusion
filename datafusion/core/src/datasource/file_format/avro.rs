@@ -25,6 +25,12 @@ mod tests {
         test_util,
     };
 
+    #[cfg(feature = "compression")]
+    use datafusion_common::GetExt;
+    #[cfg(feature = "compression")]
+    use datafusion_common::parsers::CompressionTypeVariant;
+    #[cfg(feature = "compression")]
+    use datafusion_datasource::file_compression_type::FileCompressionType;
     use datafusion_datasource_avro::AvroFormat;
     use datafusion_execution::config::SessionConfig;
     use datafusion_physical_plan::{ExecutionPlan, collect};
@@ -364,6 +370,137 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "compression")]
+    fn compress(bytes: &[u8], compression: CompressionTypeVariant) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = Vec::new();
+        match compression {
+            CompressionTypeVariant::GZIP => {
+                let mut e = flate2::write::GzEncoder::new(
+                    &mut out,
+                    flate2::Compression::default(),
+                );
+                e.write_all(bytes).unwrap();
+                e.finish().unwrap();
+            }
+            CompressionTypeVariant::BZIP2 => {
+                let mut e =
+                    bzip2::write::BzEncoder::new(&mut out, bzip2::Compression::default());
+                e.write_all(bytes).unwrap();
+                e.finish().unwrap();
+            }
+            CompressionTypeVariant::XZ => {
+                let mut e = liblzma::write::XzEncoder::new(&mut out, 6);
+                e.write_all(bytes).unwrap();
+                e.finish().unwrap();
+            }
+            CompressionTypeVariant::ZSTD => {
+                out = zstd::encode_all(bytes, 0).unwrap();
+            }
+            CompressionTypeVariant::UNCOMPRESSED => out.extend_from_slice(bytes),
+        }
+        out
+    }
+
+    #[cfg(feature = "compression")]
+    const COMPRESSIONS: [CompressionTypeVariant; 4] = [
+        CompressionTypeVariant::GZIP,
+        CompressionTypeVariant::BZIP2,
+        CompressionTypeVariant::XZ,
+        CompressionTypeVariant::ZSTD,
+    ];
+
+    #[cfg(feature = "compression")]
+    async fn query_to_string(ctx: &SessionContext, sql: &str) -> Result<String> {
+        let batches = ctx.sql(sql).await?.collect().await?;
+        Ok(batches_to_string(&batches))
+    }
+
+    #[cfg(feature = "compression")]
+    #[tokio::test]
+    async fn read_compressed_avro_files() -> Result<()> {
+        use crate::prelude::AvroReadOptions;
+
+        let testdata = test_util::arrow_test_data();
+        let source = std::fs::read(format!("{testdata}/avro/alltypes_plain.avro"))?;
+        let query = "SELECT id, bool_col, CAST(string_col AS VARCHAR) AS s \
+                     FROM t WHERE id > 3 ORDER BY id";
+
+        let ctx = SessionContext::new();
+        ctx.register_avro(
+            "t",
+            &format!("{testdata}/avro/alltypes_plain.avro"),
+            AvroReadOptions::default(),
+        )
+        .await?;
+        let expected = query_to_string(&ctx, query).await?;
+
+        for compression in COMPRESSIONS {
+            let file_compression_type = FileCompressionType::from(compression);
+            let ext = format!(".avro{}", file_compression_type.get_ext());
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join(format!("alltypes_plain{ext}"));
+            std::fs::write(&path, compress(&source, compression))?;
+
+            let ctx = SessionContext::new();
+            ctx.register_avro(
+                "t",
+                path.to_str().unwrap(),
+                AvroReadOptions {
+                    file_extension: &ext,
+                    ..Default::default()
+                }
+                .file_compression_type(file_compression_type),
+            )
+            .await?;
+            let actual = query_to_string(&ctx, query).await?;
+            assert_eq!(expected, actual, "{compression:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "compression")]
+    #[tokio::test]
+    async fn read_compressed_avro_from_object_store_stream() -> Result<()> {
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use object_store::{ObjectStoreExt, PutPayload};
+        use url::Url;
+
+        let testdata = test_util::arrow_test_data();
+        let source = std::fs::read(format!("{testdata}/avro/alltypes_plain.avro"))?;
+        let query = "SELECT id, CAST(string_col AS VARCHAR) AS s FROM t ORDER BY id";
+
+        let ctx = SessionContext::new();
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE t STORED AS AVRO \
+             LOCATION '{testdata}/avro/alltypes_plain.avro'"
+        ))
+        .await?;
+        let expected = query_to_string(&ctx, query).await?;
+
+        for compression in COMPRESSIONS {
+            let store = Arc::new(InMemory::new());
+            let ext = FileCompressionType::from(compression).get_ext();
+            store
+                .put(
+                    &Path::from(format!("data/alltypes_plain.avro{ext}")),
+                    PutPayload::from(compress(&source, compression)),
+                )
+                .await?;
+            let ctx = SessionContext::new();
+            ctx.register_object_store(&Url::parse("memory://").unwrap(), store);
+            ctx.sql(&format!(
+                "CREATE EXTERNAL TABLE t STORED AS AVRO LOCATION 'memory:///data/' \
+                 OPTIONS ('format.compression' '{compression}')"
+            ))
+            .await?;
+            let actual = query_to_string(&ctx, query).await?;
+            assert_eq!(expected, actual, "{compression:?}");
+        }
+        Ok(())
+    }
+
     async fn get_exec(
         state: &dyn Session,
         file_name: &str,
@@ -372,7 +509,7 @@ mod tests {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let testdata = test_util::arrow_test_data();
         let store_root = format!("{testdata}/avro");
-        let format = AvroFormat {};
+        let format = AvroFormat::default();
         scan_format(
             state,
             &format,

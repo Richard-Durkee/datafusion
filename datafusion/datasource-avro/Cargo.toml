@@ -18,6 +18,8 @@ version.workspace = true
 all-features = true
 
 [features]
+# Enables reading and writing whole-file compressed Avro, such as `.avro.zst`.
+compression = ["datafusion-datasource/compression"]
 # Enables `FileSource::try_to_proto` on `AvroSource` and the `AvroScan` decode
 # entry point. Mirrors the `proto` feature on `datafusion-datasource`.
 proto = [

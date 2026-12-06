@@ -657,6 +657,26 @@ counts, so DataFusion now reads a missing count as zero for files whose
 return for these files without rewriting them. Files from other writers keep
 the 56.0.0 behavior.
 
+### `AvroFormat` is no longer a unit struct
+
+`datafusion_datasource_avro::file_format::AvroFormat` now holds the compression
+of the whole file, so it can read and write files such as `data.avro.zst`.
+Code that wrote `AvroFormat` or `AvroFormat {}` must use `AvroFormat::default()`:
+
+```rust,ignore
+// 56.0.0
+let format = AvroFormat;
+
+// 57.0.0
+let format = AvroFormat::default();
+```
+
+`AvroReadOptions` has a new public field, `file_compression_type`, so exhaustive
+struct literals must add it or use `..Default::default()`. The protobuf message
+`AvroFormat` gained an optional `compression` field, so `protobuf::AvroFormat {}`
+must become `protobuf::AvroFormat::default()`. A message without the field
+decodes as uncompressed.
+
 ## Past Upgrade Guides
 
 The upgrade guides for released versions can be found here:

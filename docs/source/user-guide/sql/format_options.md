@@ -84,6 +84,23 @@ COPY source_table
   OPTIONS('COMPRESSION' 'zstd', 'COMPRESSION_LEVEL' '15');
 ```
 
+## Avro Format Options
+
+The following options are available when reading or writing Avro files.
+
+| Option      | Description                                                                                                                                                                                                           | Default Value |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| COMPRESSION | Sets the compression that should be applied to the entire Avro file, such as `data.avro.zst`. Supported values are GZIP, BZIP2, XZ, ZSTD, and UNCOMPRESSED. This is separate from the codec Avro uses for its blocks. | UNCOMPRESSED  |
+
+**Example:**
+
+```sql
+CREATE EXTERNAL TABLE t
+STORED AS AVRO
+LOCATION '/tmp/foo/'
+OPTIONS('COMPRESSION' 'zstd');
+```
+
 ## JSON Format Options
 
 The following options are available when reading or writing JSON files. Note: If any unsupported option is specified, an error will be raised and the query will fail.

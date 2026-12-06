@@ -26,6 +26,8 @@ use datafusion_common::file_options::file_type::FileType;
 use datafusion_common::format::{
     ExplainAnalyzeCategories, ExplainFormat, MetricCategory, MetricType,
 };
+#[cfg(feature = "avro")]
+use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::utils::{usize_from_wire, usize_to_wire};
 use datafusion_common::{
     NullEquality, Result, TableReference, assert_or_internal_err, context,
@@ -624,13 +626,32 @@ impl AsLogicalPlan for LogicalPlanNode {
                             }
                             Arc::new(json)
                         }
-                        FileFormatType::Avro(..) => {
+                        FileFormatType::Avro(avro) => {
                             #[cfg(feature = "avro")]
                             {
-                                Arc::new(AvroFormat)
+                                let compression: CompressionTypeVariant =
+                                    match avro.compression {
+                                        None => CompressionTypeVariant::UNCOMPRESSED,
+                                        Some(value) => {
+                                            protobuf_common::CompressionTypeVariant::try_from(
+                                                value,
+                                            )
+                                            .map_err(|_| {
+                                                proto_error(format!(
+                                                    "Unknown CompressionTypeVariant {value} in AvroFormat"
+                                                ))
+                                            })?
+                                            .into()
+                                        }
+                                    };
+                                Arc::new(
+                                    AvroFormat::default()
+                                        .with_file_compression_type(compression.into()),
+                                )
                             }
                             #[cfg(not(feature = "avro"))]
                             {
+                                let _ = avro;
                                 return not_impl_err!(
                                     "Unable to process avro file since `avro` feature is not enabled"
                                 );
@@ -1483,9 +1504,21 @@ impl AsLogicalPlan for LogicalPlanNode {
                         }
 
                         #[cfg(feature = "avro")]
-                        if format.is::<AvroFormat>() {
+                        if let Some(avro) = format.downcast_ref::<AvroFormat>() {
+                            // Uncompressed is left out, so older readers see the
+                            // same message as before the field existed.
+                            let compression = avro
+                                .compression_type()
+                                .filter(|c| c.is_compressed())
+                                .map(|c| {
+                                    protobuf_common::CompressionTypeVariant::from(
+                                        c.get_variant(),
+                                    ) as i32
+                                });
                             maybe_some_type =
-                                Some(FileFormatType::Avro(protobuf::AvroFormat {}))
+                                Some(FileFormatType::Avro(protobuf::AvroFormat {
+                                    compression,
+                                }))
                         }
 
                         if format.is::<ArrowFormat>() {

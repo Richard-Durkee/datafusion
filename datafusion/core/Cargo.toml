@@ -45,6 +45,7 @@ compression = [
     "flate2",
     "zstd",
     "datafusion-datasource-arrow/compression",
+    "datafusion-datasource-avro?/compression",
     "datafusion-datasource/compression",
 ]
 crypto_expressions = ["datafusion-functions/crypto_expressions"]

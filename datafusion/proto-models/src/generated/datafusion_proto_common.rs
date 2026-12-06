@@ -41,7 +41,13 @@ pub struct ParquetFormat {
     pub options: ::core::option::Option<TableParquetOptions>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct AvroFormat {}
+pub struct AvroFormat {
+    /// Compression of the whole file, such as `.avro.zst`. Separate from the
+    /// codec an Avro file uses for its own blocks. Absent means uncompressed,
+    /// since the enum's zero value is GZIP.
+    #[prost(enumeration = "CompressionTypeVariant", optional, tag = "1")]
+    pub compression: ::core::option::Option<i32>,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NdJsonFormat {
     #[prost(message, optional, tag = "1")]

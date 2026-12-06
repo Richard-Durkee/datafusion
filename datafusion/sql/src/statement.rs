@@ -1845,14 +1845,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             .get("format.compression")
             .map(|c| CompressionTypeVariant::from_str(c))
             .transpose()?;
-        if (file_type == "PARQUET" || file_type == "AVRO" || file_type == "ARROW")
+        if (file_type == "PARQUET" || file_type == "ARROW")
             && compression
                 .map(|c| c != CompressionTypeVariant::UNCOMPRESSED)
                 .unwrap_or(false)
         {
-            plan_err!(
-                "File compression type cannot be set for PARQUET, AVRO, or ARROW files."
-            )?;
+            plan_err!("File compression type cannot be set for PARQUET or ARROW files.")?;
         }
 
         let table_partition_cols = table_partition_cols
