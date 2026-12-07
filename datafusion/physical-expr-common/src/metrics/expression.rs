@@ -63,6 +63,15 @@ impl ExpressionEvaluatorMetrics {
         self.expression_times.get(index).map(Time::timer)
     }
 
+    /// Returns the time metric for the expression at `index`, if present.
+    ///
+    /// Use with a [`TimerChain`](super::TimerChain) to time consecutive expressions with one
+    /// clock read each.
+    #[inline]
+    pub fn eval_time(&self, index: usize) -> Option<&Time> {
+        self.expression_times.get(index)
+    }
+
     /// The number of tracked expressions.
     pub fn len(&self) -> usize {
         self.expression_times.len()

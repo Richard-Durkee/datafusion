@@ -26,6 +26,7 @@ use crate::aggregates::{
     AggregateExec, AggregateMode, aggregate_hash_table::PartialMarker,
     group_values::AccumulatorPhase,
 };
+use crate::metrics::TimerChain;
 
 use super::common::HashAggregateAccumulator;
 use super::common_clustered::{ClusteredAggregateTable, ClusteredAggregateTableMetrics};
@@ -66,11 +67,13 @@ impl ClusteredAggregateTable<PartialMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<()> {
-        let evaluated_batch = self.evaluate_batch(batch)?;
+        let mut chain = TimerChain::new(true);
+        let evaluated_batch = self.evaluate_batch(batch, &mut chain)?;
         self.aggregate_evaluated_batch(
             &evaluated_batch,
             HashAggregateAccumulator::update_batch,
             AccumulatorPhase::Update,
+            &mut chain,
         )
     }
 

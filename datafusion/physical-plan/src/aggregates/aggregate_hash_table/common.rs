@@ -34,6 +34,7 @@ use crate::aggregates::{
     AggregateExec, PhysicalGroupBy, aggregate_expressions, evaluate_group_by,
     group_id_array, max_duplicate_ordinal,
 };
+use crate::metrics::TimerChain;
 
 use super::AggregateTableMetrics;
 
@@ -200,25 +201,32 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
     pub(super) fn evaluate_batch(
         &mut self,
         batch: &RecordBatch,
+        chain: &mut TimerChain,
     ) -> Result<EvaluatedAggregateBatch> {
         let state = self.state.building_mut();
         // Outer vec: one per grouping set; inner vec: group-by expressions.
-        let grouping_set_args = self
-            .group_by_metrics
-            .time_group_key_preparation(|| evaluate_group_by(&state.group_by, batch))?;
+        let grouping_set_args = chain.step(
+            Some(self.group_by_metrics.group_key_preparation_time()),
+            || evaluate_group_by(&state.group_by, batch),
+        )?;
 
         // The evaluated args for each accumulator.
-        let accumulator_args = self.group_by_metrics.time_aggregate_arguments(|| {
-            state
-                .accumulators
-                .iter_mut()
-                .enumerate()
-                .map(|(idx, acc)| {
-                    self.aggregate_argument_metrics
-                        .time(idx, || acc.evaluate_compacted_args(batch))
+        let arguments_start = chain.mark();
+        let accumulator_args = state
+            .accumulators
+            .iter_mut()
+            .enumerate()
+            .map(|(idx, acc)| {
+                chain.step(self.aggregate_argument_metrics.get(idx), || {
+                    acc.evaluate_compacted_args(batch)
                 })
-                .collect::<Result<Vec<_>>>()
-        })?;
+            })
+            .collect::<Result<Vec<_>>>();
+        chain.add_since(
+            arguments_start,
+            Some(self.group_by_metrics.aggregate_arguments_time()),
+        );
+        let accumulator_args = accumulator_args?;
 
         Ok(EvaluatedAggregateBatch {
             grouping_set_args,
@@ -238,13 +246,16 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         aggregate_fn: AggregateBatchFn,
         accumulator_phase: AccumulatorPhase,
     ) -> Result<()> {
-        let evaluated_batch = self.evaluate_batch(batch)?;
+        // One chain covers argument evaluation, interning and accumulator
+        // updates, so consecutive timers share clock reads.
+        let mut chain = TimerChain::new(true);
+        let evaluated_batch = self.evaluate_batch(batch, &mut chain)?;
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let group_by_metrics = self.group_by_metrics.clone();
         let state = self.state.building_mut();
 
         for group_values in &evaluated_batch.grouping_set_args {
-            group_by_metrics.time_group_key_preparation(|| {
+            chain.step(Some(group_by_metrics.group_key_preparation_time()), || {
                 state
                     .group_values
                     .intern(group_values, &mut state.batch_group_indices)
@@ -254,19 +265,19 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             // this row-aligned vector independently immediately before its update.
             let group_indices = &state.batch_group_indices;
             let total_num_groups = state.group_values.len();
-            group_by_metrics.time_aggregation(|| {
-                for (idx, (acc, values)) in state
-                    .accumulators
-                    .iter_mut()
-                    .zip(evaluated_batch.accumulator_args.iter())
-                    .enumerate()
-                {
-                    accumulator_metrics.time(idx, accumulator_phase, || {
+            let aggregation_start = chain.mark();
+            let result = state
+                .accumulators
+                .iter_mut()
+                .zip(evaluated_batch.accumulator_args.iter())
+                .enumerate()
+                .try_for_each(|(idx, (acc, values))| {
+                    chain.step(accumulator_metrics.get(idx, accumulator_phase), || {
                         aggregate_fn(acc, values, group_indices, total_num_groups)
-                    })?;
-                }
-                Ok::<(), datafusion_common::DataFusionError>(())
-            })?;
+                    })
+                });
+            chain.add_since(aggregation_start, group_by_metrics.aggregation_time());
+            result?;
         }
 
         Ok(())
@@ -1239,13 +1250,19 @@ mod tests {
             &[AccumulatorPhase::ConvertToState],
         );
 
-        let values = group_by_metrics.time_aggregate_arguments(|| {
-            argument_metrics.time(0, || accumulator.evaluate_row_aligned_args(&batch))
+        let mut chain = TimerChain::new(true);
+        let arguments_start = chain.mark();
+        let values = chain.step(argument_metrics.get(0), || {
+            accumulator.evaluate_row_aligned_args(&batch)
         })?;
-        let state =
-            accumulator_metrics.time(0, AccumulatorPhase::ConvertToState, || {
-                accumulator.convert_to_state(&values)
-            })?;
+        chain.add_since(
+            arguments_start,
+            Some(group_by_metrics.aggregate_arguments_time()),
+        );
+        let state = chain.step(
+            accumulator_metrics.get(0, AccumulatorPhase::ConvertToState),
+            || accumulator.convert_to_state(&values),
+        )?;
 
         assert_eq!(
             int64_options(&state[0]),

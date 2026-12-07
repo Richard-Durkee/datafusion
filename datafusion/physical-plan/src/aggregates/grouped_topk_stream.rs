@@ -11,7 +11,7 @@ use crate::aggregates::{
     AggregateExec, PhysicalGroupBy, aggregate_expressions, aggregate_metric_label,
     evaluate_group_by,
 };
-use crate::metrics::BaselineMetrics;
+use crate::metrics::{BaselineMetrics, TimerChain};
 use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 use arrow::array::{Array, ArrayRef, RecordBatch, new_null_array};
 use arrow::compute::concat;
@@ -192,10 +192,11 @@ impl GroupedTopKAggregateStream {
                     print_batches(std::slice::from_ref(&batch))?;
                 }
                 self.row_count += batch.num_rows();
-                let group_by_values =
-                    self.group_by_metrics.time_group_key_preparation(|| {
-                        evaluate_group_by(&self.group_by, &batch)
-                    })?;
+                let mut chain = TimerChain::new(true);
+                let group_by_values = chain.step(
+                    Some(self.group_by_metrics.group_key_preparation_time()),
+                    || evaluate_group_by(&self.group_by, &batch),
+                )?;
                 assert_eq!(group_by_values.len(), 1, "Exactly 1 group value required");
                 assert_eq!(
                     group_by_values[0].len(),
@@ -206,18 +207,22 @@ impl GroupedTopKAggregateStream {
                 let input_values = if self.is_group_by_only() {
                     Arc::clone(&group_by_values)
                 } else {
-                    let input_values =
-                        self.group_by_metrics.time_aggregate_arguments(|| {
-                            self.aggregate_arguments
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, expr)| {
-                                    self.aggregate_argument_metrics.time(idx, || {
-                                        evaluate_expressions_to_arrays(expr, &batch)
-                                    })
-                                })
-                                .collect::<Result<Vec<_>>>()
-                        })?;
+                    let arguments_start = chain.mark();
+                    let input_values = self
+                        .aggregate_arguments
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, expr)| {
+                            chain.step(self.aggregate_argument_metrics.get(idx), || {
+                                evaluate_expressions_to_arrays(expr, &batch)
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>();
+                    chain.add_since(
+                        arguments_start,
+                        Some(self.group_by_metrics.aggregate_arguments_time()),
+                    );
+                    let input_values = input_values?;
                     assert_eq!(input_values.len(), 1, "Exactly 1 input required");
                     assert_eq!(input_values[0].len(), 1, "Exactly 1 input required");
                     Arc::clone(&input_values[0][0])

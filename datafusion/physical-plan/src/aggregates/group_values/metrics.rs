@@ -132,13 +132,14 @@ impl AggregateArgumentMetrics {
         Self { argument_times }
     }
 
-    pub(crate) fn time<R>(&self, index: usize, f: impl FnOnce() -> R) -> R {
+    /// Returns the argument time for the aggregate at `index`, for use with a
+    /// [`TimerChain`](crate::metrics::TimerChain).
+    pub(crate) fn get(&self, index: usize) -> Option<&Time> {
         debug_assert!(
             index < self.argument_times.len(),
             "aggregate argument metric index {index} out of range"
         );
-        let _timer = self.argument_times.get(index).map(Time::timer);
-        f()
+        self.argument_times.get(index)
     }
 }
 
@@ -211,19 +212,29 @@ impl AggregateAccumulatorMetrics {
         phase: AccumulatorPhase,
         f: impl FnOnce() -> R,
     ) -> R {
-        let times = match phase {
+        let _timer = self.get(index, phase).map(Time::timer);
+        f()
+    }
+
+    fn phase_times(&self, phase: AccumulatorPhase) -> Option<&Vec<Time>> {
+        match phase {
             AccumulatorPhase::Update => self.update_times.as_ref(),
             AccumulatorPhase::Merge => self.merge_times.as_ref(),
             AccumulatorPhase::State => self.state_times.as_ref(),
             AccumulatorPhase::ConvertToState => self.convert_to_state_times.as_ref(),
             AccumulatorPhase::Evaluate => self.evaluate_times.as_ref(),
-        };
+        }
+    }
+
+    /// Returns the time for the accumulator at `index` in `phase`, for use
+    /// with a [`TimerChain`](crate::metrics::TimerChain).
+    pub(crate) fn get(&self, index: usize, phase: AccumulatorPhase) -> Option<&Time> {
+        let times = self.phase_times(phase);
         debug_assert!(
             times.is_some_and(|times| index < times.len()),
             "aggregate accumulator metric index {index} for uninitialized phase"
         );
-        let _timer = times.and_then(|times| times.get(index)).map(Time::timer);
-        f()
+        times.and_then(|times| times.get(index))
     }
 }
 
@@ -280,16 +291,26 @@ impl GroupByMetrics {
         f()
     }
 
-    /// Times aggregate argument and collectively evaluated filter expressions.
-    pub(crate) fn time_aggregate_arguments<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _timer = self.aggregate_arguments_time.timer();
-        f()
-    }
-
     /// Times one interval containing all input-processing accumulator operations.
     pub(crate) fn time_aggregation<R>(&self, f: impl FnOnce() -> R) -> R {
         let _timer = self.aggregation_time.as_ref().map(Time::timer);
         f()
+    }
+
+    /// The group-key preparation time, for use with a [`TimerChain`](crate::metrics::TimerChain).
+    pub(crate) fn group_key_preparation_time(&self) -> &Time {
+        &self.time_calculating_group_ids
+    }
+
+    /// The aggregate argument time, for use with a [`TimerChain`](crate::metrics::TimerChain).
+    pub(crate) fn aggregate_arguments_time(&self) -> &Time {
+        &self.aggregate_arguments_time
+    }
+
+    /// The accumulator update and merge time, if tracked, for use with a
+    /// [`TimerChain`](crate::metrics::TimerChain).
+    pub(crate) fn aggregation_time(&self) -> Option<&Time> {
+        self.aggregation_time.as_ref()
     }
 
     /// Times group-value and accumulator-state/final-value output emission.

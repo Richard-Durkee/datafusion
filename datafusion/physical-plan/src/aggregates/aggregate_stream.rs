@@ -15,7 +15,7 @@ use crate::aggregates::{
     aggregate_metric_label, create_accumulators_with_metrics,
     incoming_state_batch_reservation_bytes,
 };
-use crate::metrics::{BaselineMetrics, RecordOutput};
+use crate::metrics::{BaselineMetrics, RecordOutput, TimerChain};
 use crate::stream::EmptyRecordBatchStream;
 use crate::{RecordBatchStream, SendableRecordBatchStream};
 use arrow::array::ArrayRef;
@@ -504,13 +504,18 @@ fn aggregate_batch(
     aggregate_argument_metrics: &AggregateArgumentMetrics,
     aggregate_accumulator_metrics: &AggregateAccumulatorMetrics,
 ) -> Result<usize> {
-    let mut allocated = 0usize;
-
     // 1.1 iterate accumulators and respective expressions together
     // 1.2 select the rows passing the aggregate FILTER, if any (only the
     //     columns the arguments read are copied)
     // 1.3 evaluate expressions
     // 1.4 update / merge accumulators with the expressions' values
+
+    // Sizes are taken outside the timed steps: `size()` can be expensive and
+    // is not part of argument evaluation or accumulator updates.
+    let sizes_pre: Vec<usize> = accumulators.iter().map(|accum| accum.size()).collect();
+
+    // Consecutive argument and accumulator timers share clock reads.
+    let mut chain = TimerChain::new(true);
 
     // 1.1
     accumulators
@@ -520,7 +525,7 @@ fn aggregate_batch(
         .enumerate()
         .try_for_each(|(index, ((accum, arguments), filter))| {
             // 1.2 and 1.3
-            let values = aggregate_argument_metrics.time(index, || {
+            let values = chain.step(aggregate_argument_metrics.get(index), || {
                 let batch = match filter {
                     Some(filter) => {
                         let selection = filter.evaluate(batch)?;
@@ -538,24 +543,23 @@ fn aggregate_batch(
             })?;
 
             // 1.4
-            let size_pre = accum.size();
-            let res = match mode.input_mode() {
-                AggregateInputMode::Raw => aggregate_accumulator_metrics.time(
-                    index,
-                    AccumulatorPhase::Update,
+            match mode.input_mode() {
+                AggregateInputMode::Raw => chain.step(
+                    aggregate_accumulator_metrics.get(index, AccumulatorPhase::Update),
                     || accum.update_batch(&values),
                 ),
-                AggregateInputMode::Partial => aggregate_accumulator_metrics.time(
-                    index,
-                    AccumulatorPhase::Merge,
+                AggregateInputMode::Partial => chain.step(
+                    aggregate_accumulator_metrics.get(index, AccumulatorPhase::Merge),
                     || accum.merge_batch(&values),
                 ),
-            };
-            let size_post = accum.size();
-            allocated += size_post.saturating_sub(size_pre);
-            res
+            }
         })?;
 
+    let allocated = accumulators
+        .iter()
+        .zip(sizes_pre)
+        .map(|(accum, size_pre)| accum.size().saturating_sub(size_pre))
+        .sum();
     Ok(allocated)
 }
 

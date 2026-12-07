@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::metrics::ExpressionEvaluatorMetrics;
+use crate::metrics::{ExpressionEvaluatorMetrics, TimerChain};
 use crate::physical_expr::PhysicalExpr;
 use crate::tree_node::ExprContext;
 
@@ -401,13 +401,15 @@ pub fn evaluate_expressions_to_arrays_with_metrics<'a>(
     metrics: Option<&ExpressionEvaluatorMetrics>,
 ) -> Result<Vec<ArrayRef>> {
     let num_rows = batch.num_rows();
+    let mut chain = TimerChain::new(metrics.is_some_and(|m| !m.is_empty()));
     exprs
         .into_iter()
         .enumerate()
         .map(|(idx, e)| {
-            let _timer = metrics.and_then(|m| m.scoped_timer(idx));
-            e.evaluate(batch)
-                .and_then(|col| col.into_array_of_size(num_rows))
+            chain.step(metrics.and_then(|m| m.eval_time(idx)), || {
+                e.evaluate(batch)
+                    .and_then(|col| col.into_array_of_size(num_rows))
+            })
         })
         .collect::<Result<Vec<ArrayRef>>>()
 }

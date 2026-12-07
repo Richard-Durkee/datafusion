@@ -24,6 +24,7 @@ use crate::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy, aggregate_expressions,
     evaluate_group_by,
 };
+use crate::metrics::TimerChain;
 
 use super::AggregateTableMetrics;
 use super::common::{
@@ -231,23 +232,30 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
     pub(super) fn evaluate_batch(
         &mut self,
         batch: &RecordBatch,
+        chain: &mut TimerChain,
     ) -> Result<EvaluatedAggregateBatch> {
-        let grouping_set_args =
-            self.group_by_metrics.time_group_key_preparation(|| {
-                evaluate_group_by(&self.buffer.group_by, batch)
-            })?;
+        let grouping_set_args = chain.step(
+            Some(self.group_by_metrics.group_key_preparation_time()),
+            || evaluate_group_by(&self.buffer.group_by, batch),
+        )?;
 
-        let accumulator_args = self.group_by_metrics.time_aggregate_arguments(|| {
-            self.buffer
-                .accumulators
-                .iter_mut()
-                .enumerate()
-                .map(|(idx, acc)| {
-                    self.aggregate_argument_metrics
-                        .time(idx, || acc.evaluate_compacted_args(batch))
+        let arguments_start = chain.mark();
+        let accumulator_args = self
+            .buffer
+            .accumulators
+            .iter_mut()
+            .enumerate()
+            .map(|(idx, acc)| {
+                chain.step(self.aggregate_argument_metrics.get(idx), || {
+                    acc.evaluate_compacted_args(batch)
                 })
-                .collect::<Result<Vec<_>>>()
-        })?;
+            })
+            .collect::<Result<Vec<_>>>();
+        chain.add_since(
+            arguments_start,
+            Some(self.group_by_metrics.aggregate_arguments_time()),
+        );
+        let accumulator_args = accumulator_args?;
 
         Ok(EvaluatedAggregateBatch {
             grouping_set_args,
@@ -370,45 +378,49 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
         evaluated_batch: &EvaluatedAggregateBatch,
         aggregate_fn: AggregateBatchFn,
         accumulator_phase: AccumulatorPhase,
+        chain: &mut TimerChain,
     ) -> Result<()> {
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         let group_by_metrics = self.group_by_metrics.clone();
         for group_values in &evaluated_batch.grouping_set_args {
-            let total_num_groups = group_by_metrics.time_group_key_preparation(|| {
-                let starting_num_groups = self.buffer.group_values.len();
-                self.buffer
-                    .group_values
-                    .intern(group_values, &mut self.buffer.group_indices)?;
-                let total_num_groups = self.buffer.group_values.len();
-                if total_num_groups > starting_num_groups {
-                    self.buffer.group_clustering.new_groups(
-                        group_values,
-                        &self.buffer.group_indices,
-                        total_num_groups,
-                    )?;
-                }
-                Ok::<_, datafusion_common::DataFusionError>(total_num_groups)
-            })?;
+            let total_num_groups = chain.step(
+                Some(group_by_metrics.group_key_preparation_time()),
+                || {
+                    let starting_num_groups = self.buffer.group_values.len();
+                    self.buffer
+                        .group_values
+                        .intern(group_values, &mut self.buffer.group_indices)?;
+                    let total_num_groups = self.buffer.group_values.len();
+                    if total_num_groups > starting_num_groups {
+                        self.buffer.group_clustering.new_groups(
+                            group_values,
+                            &self.buffer.group_indices,
+                            total_num_groups,
+                        )?;
+                    }
+                    Ok::<_, datafusion_common::DataFusionError>(total_num_groups)
+                },
+            )?;
 
-            group_by_metrics.time_aggregation(|| {
-                for (idx, (acc, values)) in self
-                    .buffer
-                    .accumulators
-                    .iter_mut()
-                    .zip(evaluated_batch.accumulator_args.iter())
-                    .enumerate()
-                {
-                    accumulator_metrics.time(idx, accumulator_phase, || {
+            let aggregation_start = chain.mark();
+            let result = self
+                .buffer
+                .accumulators
+                .iter_mut()
+                .zip(evaluated_batch.accumulator_args.iter())
+                .enumerate()
+                .try_for_each(|(idx, (acc, values))| {
+                    chain.step(accumulator_metrics.get(idx, accumulator_phase), || {
                         aggregate_fn(
                             acc,
                             values,
                             &self.buffer.group_indices,
                             total_num_groups,
                         )
-                    })?;
-                }
-                Ok::<(), datafusion_common::DataFusionError>(())
-            })?;
+                    })
+                });
+            chain.add_since(aggregation_start, group_by_metrics.aggregation_time());
+            result?;
         }
 
         Ok(())

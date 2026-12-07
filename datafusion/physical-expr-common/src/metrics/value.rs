@@ -358,6 +358,106 @@ impl Drop for ScopedTimerGuard<'_> {
     }
 }
 
+/// Times a sequence of consecutive steps with one clock read per step.
+///
+/// A [`ScopedTimerGuard`] per step reads the clock twice per step. When steps
+/// run back to back, the end of one step is the start of the next, so a chain
+/// reads the clock once when it starts and once after each step. `N` steps cost
+/// `N + 1` reads instead of `2N`.
+///
+/// Step `i` is charged the interval from the end of step `i - 1` (or the start
+/// of the chain) to its own end. Any work between two steps, such as iterator
+/// bookkeeping, is therefore charged to the next step rather than dropped.
+/// Work after the last step is not charged. Keep expensive untimed work out
+/// of a chain, or end it with [`Self::lap`]`(None)`.
+///
+/// An enclosing timer can reuse the same reads: take a [`TimerChainMark`] with
+/// [`Self::mark`] before the inner steps and pass it to [`Self::add_since`]
+/// after them. The enclosing time is then the span of its inner steps.
+///
+/// A chain created with [`Self::new`]`(false)` never reads the clock and
+/// records nothing.
+///
+/// # Example
+/// ```
+/// # use datafusion_physical_expr_common::metrics::{Time, TimerChain};
+/// let outer = Time::new();
+/// let steps = [Time::new(), Time::new()];
+///
+/// let mut chain = TimerChain::new(true);
+/// let mark = chain.mark();
+/// for time in &steps {
+///     chain.step(Some(time), || { /* work */ });
+/// }
+/// chain.add_since(mark, Some(&outer));
+/// assert!(outer.value() >= steps[0].value() + steps[1].value() - 1);
+/// ```
+#[derive(Debug)]
+pub struct TimerChain {
+    /// End of the most recent step, or the start of the chain. `None` when
+    /// the chain is disabled.
+    last: Option<Instant>,
+}
+
+/// A point in a [`TimerChain`], used to time an enclosing span of steps.
+#[derive(Debug, Clone, Copy)]
+pub struct TimerChainMark(Option<Instant>);
+
+impl TimerChain {
+    /// Starts a chain. When `enabled` is true this reads the clock once.
+    /// Otherwise the chain never reads the clock.
+    #[inline]
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            last: enabled.then(Instant::now),
+        }
+    }
+
+    /// Returns true if this chain reads the clock and records time.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// Runs `f` as the next step and charges its interval to `time`, if any.
+    ///
+    /// The clock is read after `f` returns, also when `time` is `None`, so the
+    /// following step starts at the right point.
+    #[inline]
+    pub fn step<R>(&mut self, time: Option<&Time>, f: impl FnOnce() -> R) -> R {
+        let result = f();
+        self.lap(time);
+        result
+    }
+
+    /// Ends the current step now and charges its interval to `time`, if any.
+    #[inline]
+    pub fn lap(&mut self, time: Option<&Time>) {
+        if let Some(last) = self.last {
+            let now = Instant::now();
+            if let Some(time) = time {
+                time.add_duration(now.saturating_duration_since(last));
+            }
+            self.last = Some(now);
+        }
+    }
+
+    /// Returns the current position of the chain, without reading the clock.
+    #[inline]
+    pub fn mark(&self) -> TimerChainMark {
+        TimerChainMark(self.last)
+    }
+
+    /// Charges the interval from `mark` to the end of the latest step to
+    /// `time`, if any, without reading the clock.
+    #[inline]
+    pub fn add_since(&self, mark: TimerChainMark, time: Option<&Time>) {
+        if let (Some(start), Some(end), Some(time)) = (mark.0, self.last, time) {
+            time.add_duration(end.saturating_duration_since(start));
+        }
+    }
+}
+
 /// Counters tracking pruning metrics
 ///
 /// For example, a file scanner initially is planned to scan 10 files, but skipped
@@ -1609,5 +1709,98 @@ mod tests {
             .to_string(),
             "25% (250.0 K/1.00 M)"
         );
+    }
+
+    fn sleep_ms(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    #[test]
+    fn timer_chain_charges_each_step_and_enclosing_span() {
+        let outer = Time::new();
+        let steps = [Time::new(), Time::new(), Time::new()];
+
+        let mut chain = TimerChain::new(true);
+        assert!(chain.is_enabled());
+        let mark = chain.mark();
+        for (ms, time) in [5, 0, 10].into_iter().zip(&steps) {
+            let r = chain.step(Some(time), || {
+                sleep_ms(ms);
+                ms
+            });
+            assert_eq!(r, ms);
+        }
+        chain.add_since(mark, Some(&outer));
+
+        let ms = Duration::from_millis(1).as_nanos() as usize;
+        assert!(steps[0].value() >= 5 * ms);
+        assert!(steps[1].value() >= 1);
+        assert!(steps[2].value() >= 10 * ms);
+
+        // Each step rounds up to at least 1ns, so the sum can exceed the
+        // enclosing span by at most one nanosecond per step.
+        let sum: usize = steps.iter().map(Time::value).sum();
+        assert!(outer.value() <= sum);
+        assert!(sum - outer.value() <= steps.len());
+    }
+
+    #[test]
+    fn timer_chain_charges_gap_to_next_step() {
+        let first = Time::new();
+        let second = Time::new();
+
+        let mut chain = TimerChain::new(true);
+        chain.step(Some(&first), || {});
+        sleep_ms(5);
+        chain.step(Some(&second), || {});
+
+        let ms = Duration::from_millis(1).as_nanos() as usize;
+        assert!(first.value() >= 1);
+        assert!(second.value() >= 5 * ms);
+    }
+
+    #[test]
+    fn timer_chain_absent_metric_still_advances() {
+        let outer = Time::new();
+        let last = Time::new();
+
+        let mut chain = TimerChain::new(true);
+        let mark = chain.mark();
+        chain.step(None, || sleep_ms(5));
+        chain.step(Some(&last), || {});
+        chain.add_since(mark, Some(&outer));
+        // An absent enclosing metric is ignored.
+        chain.add_since(mark, None);
+
+        // The untimed first step is not charged to `last`, but is part of
+        // the enclosing span.
+        let ms = Duration::from_millis(1).as_nanos() as usize;
+        assert!(last.value() >= 1);
+        assert!(outer.value() + 1 >= last.value() + 5 * ms);
+    }
+
+    #[test]
+    fn timer_chain_disabled_records_nothing() {
+        let outer = Time::new();
+        let step = Time::new();
+
+        let mut chain = TimerChain::new(false);
+        assert!(!chain.is_enabled());
+        let mark = chain.mark();
+        let r = chain.step(Some(&step), || 42);
+        chain.lap(Some(&step));
+        chain.add_since(mark, Some(&outer));
+
+        assert_eq!(r, 42);
+        assert_eq!(step.value(), 0);
+        assert_eq!(outer.value(), 0);
+    }
+
+    #[test]
+    fn timer_chain_empty_span_is_nonzero() {
+        let outer = Time::new();
+        let chain = TimerChain::new(true);
+        chain.add_since(chain.mark(), Some(&outer));
+        assert_eq!(outer.value(), 1);
     }
 }

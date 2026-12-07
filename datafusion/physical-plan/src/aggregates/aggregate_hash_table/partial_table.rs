@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::aggregates::group_values::{AccumulatorPhase, new_group_values};
 use crate::aggregates::order::GroupClustering;
 use crate::aggregates::{AggregateExec, evaluate_group_by};
+use crate::metrics::TimerChain;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, assert_eq_or_internal_err};
@@ -118,9 +119,11 @@ impl AggregateHashTable<PartialSkipMarker> {
         batch: &RecordBatch,
     ) -> Result<RecordBatch> {
         let state = self.state.building_mut();
-        let grouping_set_args = self
-            .group_by_metrics
-            .time_group_key_preparation(|| evaluate_group_by(&state.group_by, batch))?;
+        let mut chain = TimerChain::new(true);
+        let grouping_set_args = chain.step(
+            Some(self.group_by_metrics.group_key_preparation_time()),
+            || evaluate_group_by(&state.group_by, batch),
+        )?;
 
         assert_eq_or_internal_err!(
             grouping_set_args.len(),
@@ -131,16 +134,21 @@ impl AggregateHashTable<PartialSkipMarker> {
 
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         for (idx, acc) in state.accumulators.iter_mut().enumerate() {
-            let values = self.group_by_metrics.time_aggregate_arguments(|| {
-                self.aggregate_argument_metrics
-                    .time(idx, || acc.evaluate_row_aligned_args(batch))
-            })?;
+            let arguments_start = chain.mark();
+            let values = chain.step(self.aggregate_argument_metrics.get(idx), || {
+                acc.evaluate_row_aligned_args(batch)
+            });
+            chain.add_since(
+                arguments_start,
+                Some(self.group_by_metrics.aggregate_arguments_time()),
+            );
+            let values = values?;
 
-            output.extend(accumulator_metrics.time(
-                idx,
-                AccumulatorPhase::ConvertToState,
+            let columns = chain.step(
+                accumulator_metrics.get(idx, AccumulatorPhase::ConvertToState),
                 || acc.convert_to_state(&values),
-            )?);
+            )?;
+            output.extend(columns);
         }
 
         Ok(RecordBatch::try_new(

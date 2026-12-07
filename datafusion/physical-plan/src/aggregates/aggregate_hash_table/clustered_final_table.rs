@@ -15,6 +15,7 @@ use datafusion_common::Result;
 use crate::aggregates::aggregate_hash_table::FinalMarker;
 use crate::aggregates::order::GroupClusteringMode;
 use crate::aggregates::{AggregateExec, AggregateMode, group_values::AccumulatorPhase};
+use crate::metrics::TimerChain;
 
 use super::common::HashAggregateAccumulator;
 use super::common_clustered::{ClusteredAggregateTable, ClusteredAggregateTableMetrics};
@@ -54,7 +55,8 @@ impl ClusteredAggregateTable<FinalMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<()> {
-        let evaluated_batch = self.evaluate_batch(batch)?;
+        let mut chain = TimerChain::new(true);
+        let evaluated_batch = self.evaluate_batch(batch, &mut chain)?;
         // `PhysicalGroupBy::as_final()` removes grouping sets while planning
         // final aggregation, so clustered final aggregation sees one grouping.
         debug_assert_eq!(evaluated_batch.grouping_set_args.len(), 1);
@@ -62,6 +64,7 @@ impl ClusteredAggregateTable<FinalMarker> {
             &evaluated_batch,
             HashAggregateAccumulator::merge_batch,
             AccumulatorPhase::Merge,
+            &mut chain,
         )
     }
 
