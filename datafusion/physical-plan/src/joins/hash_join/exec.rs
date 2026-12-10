@@ -27,6 +27,7 @@ use crate::joins::hash_join::not_in::{NotIn, NotInBuild};
 use crate::joins::hash_join::regular_join::RegularHashJoinStream;
 use crate::joins::hash_join::shared_bounds::{
     ColumnBounds, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
+    range_key_positions,
 };
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
@@ -85,6 +86,7 @@ use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_expr::Accumulator;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
+use datafusion_physical_expr::PartitioningSatisfaction;
 use datafusion_physical_expr::equivalence::{
     ProjectionMapping, join_equivalence_properties,
 };
@@ -1190,7 +1192,31 @@ impl HashJoinExec {
                 Partitioning::Hash(_, left_partition_count),
                 Partitioning::Hash(_, right_partition_count),
             ) => left_partition_count == right_partition_count,
-            (Partitioning::Range(_), Partitioning::Range(_)) => {
+            (Partitioning::Range(_), Partitioning::Range(right_range)) => {
+                let right_keys = self
+                    .on
+                    .iter()
+                    .map(|(_, right)| Arc::clone(right))
+                    .collect::<Vec<_>>();
+                // Routing needs each range key placed among the probe keys:
+                // by identity, or in order when the range satisfies all of
+                // them exactly through equivalences.
+                let placed_by_identity = right_range.ordering().iter().all(|sort_expr| {
+                    right_keys.iter().any(|key| key.eq(&sort_expr.expr))
+                });
+                let in_order = matches!(
+                    self.right.output_partitioning().satisfaction(
+                        &Distribution::KeyPartitioned(right_keys.clone()),
+                        self.right.equivalence_properties(),
+                        false,
+                    ),
+                    PartitioningSatisfaction::Exact
+                );
+                if !(placed_by_identity || in_order)
+                    || range_key_positions(&right_keys, right_range).is_none()
+                {
+                    return false;
+                }
                 let children = [self.left.as_ref(), self.right.as_ref()];
                 matches!(
                     self.input_distribution_requirements()
@@ -12601,6 +12627,116 @@ mod tests {
                 )?),
             ])?
             .build()
+    }
+
+    /// A partitioned join on `a1 = a2 AND b1 = b2` whose left input is range
+    /// partitioned on join key `left_key` and right input on `right_key`.
+    fn two_key_join_range_partitioned_on(
+        left_key: usize,
+        right_key: usize,
+    ) -> Result<HashJoinExec> {
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("a1", DataType::Int32, true),
+            Field::new("b1", DataType::Int32, true),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("a2", DataType::Int32, true),
+            Field::new("b2", DataType::Int32, true),
+        ]));
+        let on: JoinOn = vec![
+            (
+                Arc::new(Column::new_with_schema("a1", &left_schema)?) as _,
+                Arc::new(Column::new_with_schema("a2", &right_schema)?) as _,
+            ),
+            (
+                Arc::new(Column::new_with_schema("b1", &left_schema)?) as _,
+                Arc::new(Column::new_with_schema("b2", &right_schema)?) as _,
+            ),
+        ];
+        let range_on = |expr: &PhysicalExprRef| -> Result<Partitioning> {
+            Ok(Partitioning::Range(RangePartitioning::try_new(
+                [PhysicalSortExpr {
+                    expr: Arc::clone(expr),
+                    options: Default::default(),
+                }]
+                .into(),
+                vec![SplitPoint::new(vec![ScalarValue::Int32(Some(10))])],
+            )?))
+        };
+        let left = Arc::new(PartitionedTestExec::try_new(
+            left_schema,
+            range_on(&on[left_key].0)?,
+        )?);
+        let right = Arc::new(PartitionedTestExec::try_new(
+            right_schema,
+            range_on(&on[right_key].1)?,
+        )?);
+        HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+    }
+
+    /// A range on all join keys in another order routes each key to the
+    /// join key it is, not to the join key at the same position.
+    #[test]
+    fn test_range_key_positions_follow_permuted_keys() -> Result<()> {
+        use crate::joins::hash_join::shared_bounds::range_key_positions;
+
+        let schema = Schema::new(vec![
+            Field::new("a2", DataType::Int32, true),
+            Field::new("b2", DataType::Int32, true),
+        ]);
+        let a2: PhysicalExprRef = Arc::new(Column::new_with_schema("a2", &schema)?);
+        let b2: PhysicalExprRef = Arc::new(Column::new_with_schema("b2", &schema)?);
+        let range = RangePartitioning::try_new(
+            [
+                PhysicalSortExpr::new(Arc::clone(&b2), Default::default()),
+                PhysicalSortExpr::new(Arc::clone(&a2), Default::default()),
+            ]
+            .into(),
+            vec![SplitPoint::new(vec![
+                ScalarValue::Int32(Some(10)),
+                ScalarValue::Int32(Some(10)),
+            ])],
+        )?;
+        assert_eq!(range_key_positions(&[a2, b2], &range), Some(vec![1, 0]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_range_partitioning_on_one_of_two_join_keys() -> Result<()> {
+        let mut session_config = SessionConfig::default();
+        session_config
+            .options_mut()
+            .optimizer
+            .enable_join_dynamic_filter_pushdown = true;
+        let co_partitioned = |join: &HashJoinExec| -> Result<bool> {
+            let children = [join.left().as_ref(), join.right().as_ref()];
+            Ok(join
+                .input_distribution_requirements()
+                .unsatisfied_co_partitioned_children(join.name(), &children)?
+                .is_empty())
+        };
+
+        // Rows matching on both keys match on the second, so the same split
+        // points on it co-partition the join.
+        let join = two_key_join_range_partitioned_on(1, 1)?;
+        assert!(co_partitioned(&join)?);
+        assert!(join.allow_join_dynamic_filter_pushdown(session_config.options()));
+
+        // On different keys, matching rows can land in different partitions.
+        let join = two_key_join_range_partitioned_on(0, 1)?;
+        assert!(!co_partitioned(&join)?);
+        assert!(!join.allow_join_dynamic_filter_pushdown(session_config.options()));
+        Ok(())
     }
 
     #[test]

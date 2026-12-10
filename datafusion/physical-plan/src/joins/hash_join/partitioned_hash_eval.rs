@@ -302,8 +302,9 @@ enum Lookup {
 pub enum PartitionRouter {
     /// `hash(keys) % partitions`, as hash repartitioning routes rows.
     Hash(SeededRandomState),
-    /// The probe side's range partitioning.
-    Range(Arc<RangeExpr>),
+    /// The probe side's range partitioning, and the position of each of its
+    /// keys among the join keys the router is given.
+    Range(Arc<RangeExpr>, Arc<[usize]>),
 }
 
 impl PartitionRouter {
@@ -325,8 +326,12 @@ impl PartitionRouter {
                 }
                 Ok(())
             }
-            PartitionRouter::Range(range) => {
-                range.route_partition_ids(keys, partition_ids)
+            PartitionRouter::Range(range, key_positions) => {
+                let keys = key_positions
+                    .iter()
+                    .map(|&i| Arc::clone(&keys[i]))
+                    .collect::<Vec<_>>();
+                range.route_partition_ids(&keys, partition_ids)
             }
         }
     }
@@ -334,7 +339,7 @@ impl PartitionRouter {
     fn seed(&self) -> Option<u64> {
         match self {
             PartitionRouter::Hash(random_state) => Some(random_state.seed()),
-            PartitionRouter::Range(_) => None,
+            PartitionRouter::Range(..) => None,
         }
     }
 }

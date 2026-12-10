@@ -1888,6 +1888,23 @@ pub fn ensure_distribution_with_stats(
                             ),
                         )?
                         .is_satisfied()
+                        // A range layout on some of a partitioned join's keys
+                        // can co-partition it; the relationship check below
+                        // repartitions on all keys if the children do not
+                        // line up.
+                        || (is_partitioned_join
+                            && matches!(
+                                child.plan.output_partitioning(),
+                                Partitioning::Range(_)
+                            )
+                            && input_distributions
+                                .child_satisfaction(
+                                    child_idx,
+                                    child.plan.as_ref(),
+                                    ChildSatisfactionOptions::new()
+                                        .with_allow_subset(true),
+                                )?
+                                .is_satisfied())
                         || plan.downcast_ref::<AggregateExec>().is_some_and(
                             |aggregate| {
                                 aggregate.input_keeps_groups_local(

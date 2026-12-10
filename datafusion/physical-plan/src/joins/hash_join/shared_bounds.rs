@@ -846,11 +846,25 @@ impl SharedBuildAccumulator {
                     num_partitions,
                     range_partitioning.partition_count()
                 );
-                PartitionRouter::Range(Arc::new(RangeExpr::try_new_with_schema(
-                    self.on_right.clone(),
-                    range_partitioning,
-                    &self.probe_schema,
-                )?))
+                let Some(key_positions) =
+                    range_key_positions(&self.on_right, range_partitioning)
+                else {
+                    return internal_err!(
+                        "Range partitioning keys are not among the join keys"
+                    );
+                };
+                let on_columns = key_positions
+                    .iter()
+                    .map(|&i| Arc::clone(&self.on_right[i]))
+                    .collect();
+                PartitionRouter::Range(
+                    Arc::new(RangeExpr::try_new_with_schema(
+                        on_columns,
+                        range_partitioning,
+                        &self.probe_schema,
+                    )?),
+                    key_positions.into(),
+                )
             }
             None => PartitionRouter::Hash(self.repartition_random_state.clone()),
         })
@@ -1016,6 +1030,25 @@ pub(super) fn completed_partitions_for_test(acc: &SharedBuildAccumulator) -> usi
         panic!("expected partitioned accumulator");
     };
     *completed_partitions
+}
+
+/// Returns the position among `join_keys` of each key of `range`, matching
+/// each key to the join key it is. If some key is only equivalent to a join
+/// key, a range on all keys falls back to matching them in order; callers
+/// must first check that the range satisfies the join keys exactly, which is
+/// order sensitive. Returns `None` if a key cannot be placed.
+pub(super) fn range_key_positions(
+    join_keys: &[PhysicalExprRef],
+    range: &RangePartitioning,
+) -> Option<Vec<usize>> {
+    let range_keys = range.ordering();
+    range_keys
+        .iter()
+        .map(|sort_expr| join_keys.iter().position(|key| key.eq(&sort_expr.expr)))
+        .collect::<Option<Vec<_>>>()
+        .or_else(|| {
+            (range_keys.len() == join_keys.len()).then(|| (0..join_keys.len()).collect())
+        })
 }
 
 #[cfg(test)]

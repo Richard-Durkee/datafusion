@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use datafusion_common::{Result, internal_err};
-use datafusion_physical_expr::{Distribution, Partitioning, PartitioningSatisfaction};
+use datafusion_physical_expr::{
+    Distribution, EquivalenceProperties, Partitioning, PartitioningSatisfaction,
+    PhysicalExpr,
+};
 
 use crate::execution_plan::{ExecutionPlan, ExecutionPlanProperties, InvariantLevel};
 
@@ -284,6 +287,58 @@ impl InputDistributionRequirements {
         co_partitioned: &[usize],
         children: &[&dyn ExecutionPlan],
     ) -> bool {
+        self.co_partitioned_on_all_keys(co_partitioned, children)
+            || self.co_partitioned_on_range_key_subset(co_partitioned, children)
+    }
+
+    /// Children range-partitioned on the same positions of their required
+    /// keys, with the same split points, are co-partitioned: equal key tuples
+    /// have equal values at those positions, so they land in the same
+    /// partition. Hash partitioning on a subset is not accepted here, since
+    /// the hash also depends on which columns are hashed.
+    fn co_partitioned_on_range_key_subset(
+        &self,
+        co_partitioned: &[usize],
+        children: &[&dyn ExecutionPlan],
+    ) -> bool {
+        let mut first: Option<(&Partitioning, Vec<usize>)> = None;
+        for &child_idx in co_partitioned {
+            let Distribution::KeyPartitioned(required) =
+                &self.children[child_idx].distribution
+            else {
+                return false;
+            };
+            let child = children[child_idx];
+            let partitioning = child.properties().output_partitioning();
+            let Some(positions) = range_key_positions(
+                partitioning,
+                required,
+                child.equivalence_properties(),
+            ) else {
+                return false;
+            };
+            match &first {
+                None => first = Some((partitioning, positions)),
+                Some((first_partitioning, first_positions)) => {
+                    if *first_positions != positions
+                        || !compatible_co_partitioning_layout(
+                            first_partitioning,
+                            partitioning,
+                        )
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn co_partitioned_on_all_keys(
+        &self,
+        co_partitioned: &[usize],
+        children: &[&dyn ExecutionPlan],
+    ) -> bool {
         let first_idx = co_partitioned[0];
         let first_requirement = &self.children[first_idx];
         let first = children[first_idx];
@@ -348,6 +403,32 @@ fn validate_child_index(
     }
     seen[child_idx] = true;
     Ok(())
+}
+
+/// Returns, for each key of a `Range` partitioning, the position of the
+/// equivalent expression in `required`, or `None` if the partitioning is not
+/// `Range` or some key is not one of `required`.
+fn range_key_positions(
+    partitioning: &Partitioning,
+    required: &[Arc<dyn PhysicalExpr>],
+    eq_properties: &EquivalenceProperties,
+) -> Option<Vec<usize>> {
+    let Partitioning::Range(range) = partitioning else {
+        return None;
+    };
+    let eq_group = eq_properties.eq_group();
+    let required = required
+        .iter()
+        .map(|expr| eq_group.normalize_expr(Arc::clone(expr)))
+        .collect::<Vec<_>>();
+    range
+        .ordering()
+        .iter()
+        .map(|sort_expr| {
+            let key = eq_group.normalize_expr(Arc::clone(&sort_expr.expr));
+            required.iter().position(|expr| expr.eq(&key))
+        })
+        .collect()
 }
 
 fn compatible_co_partitioning_layout(
