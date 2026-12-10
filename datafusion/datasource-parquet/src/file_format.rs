@@ -25,6 +25,7 @@ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_K
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_sink_config::FileSinkConfig;
+use datafusion_datasource::row_group_statistics::RowGroupStatistics;
 
 use datafusion_datasource::file_format::{
     FileFormat, FileFormatFactory, ensure_unique_field_names,
@@ -670,6 +671,31 @@ impl FileFormat for ParquetFormat {
             // `buffer_unordered`).
             _ => fetch.await,
         }
+    }
+
+    async fn infer_row_group_statistics(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        table_schema: SchemaRef,
+        object: &ObjectMeta,
+    ) -> Result<Option<Arc<RowGroupStatistics>>> {
+        let file_decryption_properties =
+            get_file_decryption_properties(state, &self.options, &object.location)
+                .await?;
+        let file_metadata_cache =
+            state.runtime_env().cache_manager.get_file_metadata_cache();
+        let metadata = DFParquetMetadata::new(store.as_ref(), object)
+            .with_metadata_size_hint(self.metadata_size_hint())
+            .with_decryption_properties(file_decryption_properties)
+            .with_file_metadata_cache(Some(file_metadata_cache))
+            .fetch_metadata()
+            .await?;
+        Ok(crate::metadata::row_group_statistics_from_parquet_metadata(
+            &metadata,
+            &table_schema,
+        )?
+        .map(Arc::new))
     }
 
     async fn create_physical_plan(

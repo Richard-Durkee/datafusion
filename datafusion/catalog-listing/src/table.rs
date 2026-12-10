@@ -1015,9 +1015,30 @@ impl ListingTable {
                 } else {
                     (Arc::new(Statistics::new_unknown(&self.file_schema)), None)
                 };
-                Ok(part_file
+                let mut part_file = part_file
                     .with_statistics(statistics)
-                    .with_ordering(ordering))
+                    .with_ordering(ordering);
+                // Custom adapters can change values relative to file statistics.
+                if ctx.config_options().optimizer.infer_range_partitioning
+                    && self.expr_adapter_factory.is_none()
+                    && let Some(row_group_statistics) = self
+                        .options
+                        .format
+                        .infer_row_group_statistics(
+                            ctx,
+                            store,
+                            Arc::clone(&self.file_schema),
+                            &part_file.object_meta,
+                        )
+                        .await
+                        // Best effort: a file we cannot read statistics for
+                        // keeps the plan it would get with the option off.
+                        .ok()
+                        .flatten()
+                {
+                    part_file.extensions.insert_arc(row_group_statistics);
+                }
+                Ok(part_file)
             })
             .boxed()
             .buffer_unordered(

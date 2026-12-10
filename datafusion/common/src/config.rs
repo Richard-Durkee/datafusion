@@ -1857,6 +1857,25 @@ config_namespace! {
         /// HashJoin can work more efficiently than SortMergeJoin but consumes more memory
         pub prefer_hash_join: bool, default = true
 
+        /// When set to true, Parquet scans read per row group min/max statistics
+        /// during planning, and a partitioned hash join whose inputs are both
+        /// clustered on the join key is planned on key ranges derived from those
+        /// statistics instead of hash repartitioning both inputs. Row groups that
+        /// span a range boundary are read by both neighboring partitions, each
+        /// keeping only its own key range.
+        pub infer_range_partitioning: bool, default = false
+
+        /// Maximum fraction of extra rows the inferred range partitioning may
+        /// read because row groups span range boundaries. Above this the join
+        /// keeps hash repartitioning.
+        pub infer_range_partitioning_max_overlap: f64, default = 0.1
+
+        /// Number of key ranges for the inferred range partitioning. Values
+        /// below `target_partitions`, including 0, use `target_partitions`.
+        /// More ranges than threads give each join partition a smaller hash
+        /// table.
+        pub infer_range_partitioning_partitions: usize, default = 0
+
         /// When set to true, piecewise merge join is enabled. PiecewiseMergeJoin is currently
         /// experimental. Physical planner will opt for PiecewiseMergeJoin when there is only
         /// one range filter.

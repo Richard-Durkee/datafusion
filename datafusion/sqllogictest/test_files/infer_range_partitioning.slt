@@ -1,0 +1,328 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Range partitioning inferred from Parquet row group statistics
+# (`datafusion.optimizer.infer_range_partitioning`).
+#
+# `orders` and `items` are written sorted on the join key with small row
+# groups. Every order has three items, and the items row groups hold 7 rows,
+# so most items row groups share their first or last key with a neighbor.
+# Both tables also have rows with a null key.
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+# Keep the join partitioned even though the tables are tiny.
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold = 0;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+statement ok
+COPY (
+  SELECT * FROM (
+    SELECT value AS o_key, value * 10 AS o_total, value * 17 % 41 AS o_scatter FROM range(1, 41)
+    UNION ALL SELECT NULL AS o_key, 7 AS o_total, 0 AS o_scatter
+  ) ORDER BY o_key NULLS LAST
+)
+TO 'test_files/scratch/infer_range_partitioning/orders.parquet'
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' '5');
+
+statement ok
+COPY (
+  SELECT * FROM (
+    SELECT o.value AS i_key, l.value AS i_line, o.value * 100 + l.value AS i_price,
+      o.value * 17 % 41 AS i_scatter
+    FROM range(1, 41) o CROSS JOIN range(1, 4) l
+    UNION ALL SELECT NULL AS i_key, 9 AS i_line, 1 AS i_price, 0 AS i_scatter
+  ) ORDER BY i_key NULLS LAST, i_line
+)
+TO 'test_files/scratch/infer_range_partitioning/items.parquet'
+STORED AS PARQUET
+OPTIONS ('format.max_row_group_size' '7');
+
+statement ok
+CREATE EXTERNAL TABLE orders STORED AS PARQUET
+LOCATION 'test_files/scratch/infer_range_partitioning/orders.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE items STORED AS PARQUET
+LOCATION 'test_files/scratch/infer_range_partitioning/items.parquet';
+
+# Baseline results with the option off.
+
+query IIII
+SELECT count(*), sum(o_total), sum(i_price), count(DISTINCT o_key)
+FROM orders JOIN items ON o_key = i_key;
+----
+120 24600 246240 40
+
+query II
+SELECT count(*), count(o_key) FROM orders LEFT JOIN items ON o_key = i_key;
+----
+121 120
+
+query II
+SELECT count(*), count(i_key) FROM orders FULL JOIN items ON o_key = i_key;
+----
+122 120
+
+query IIII
+SELECT o_key, count(*), sum(i_price), max(o_total)
+FROM orders JOIN items ON o_key = i_key
+WHERE i_line < 3 AND o_key BETWEEN 9 AND 12
+GROUP BY o_key ORDER BY o_key;
+----
+9 2 1803 90
+10 2 2003 100
+11 2 2203 110
+12 2 2403 120
+
+statement ok
+set datafusion.optimizer.infer_range_partitioning = true;
+
+# Each 7-row items row group that shares a key with its neighbor is read
+# twice, which is a large fraction of such a small table.
+statement ok
+set datafusion.optimizer.infer_range_partitioning_max_overlap = 0.5;
+
+# The tables must be scanned again to pick up the row group statistics.
+statement ok
+DROP TABLE orders;
+
+statement ok
+DROP TABLE items;
+
+statement ok
+CREATE EXTERNAL TABLE orders STORED AS PARQUET
+LOCATION 'test_files/scratch/infer_range_partitioning/orders.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE items STORED AS PARQUET
+LOCATION 'test_files/scratch/infer_range_partitioning/items.parquet';
+
+# Both inputs are sliced on the same split points and the join reads them
+# without a RepartitionExec.
+query TT
+EXPLAIN SELECT count(*) FROM orders JOIN items ON o_key = i_key;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: orders.o_key = items.i_key
+05)--------TableScan: orders projection=[o_key]
+06)--------TableScan: items projection=[i_key]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_key@0, i_key@0)], projection=[]
+06)----------RangeSliceExec: key=o_key@0, split_points=[11, 22, 29]
+07)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet]]}, projection=[o_key], output_ordering=[o_key@0 ASC NULLS LAST], output_partitioning=UnknownPartitioning(4), file_type=parquet
+08)----------RangeSliceExec: key=i_key@0, split_points=[11, 22, 29]
+09)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet]]}, projection=[i_key], output_ordering=[i_key@0 ASC NULLS LAST], output_partitioning=UnknownPartitioning(4), file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+
+
+query IIII
+SELECT count(*), sum(o_total), sum(i_price), count(DISTINCT o_key)
+FROM orders JOIN items ON o_key = i_key;
+----
+120 24600 246240 40
+
+query II
+SELECT count(*), count(o_key) FROM orders LEFT JOIN items ON o_key = i_key;
+----
+121 120
+
+query II
+SELECT count(*), count(i_key) FROM orders FULL JOIN items ON o_key = i_key;
+----
+122 120
+
+query IIII
+SELECT o_key, count(*), sum(i_price), max(o_total)
+FROM orders JOIN items ON o_key = i_key
+WHERE i_line < 3 AND o_key BETWEEN 9 AND 12
+GROUP BY o_key ORDER BY o_key;
+----
+9 2 1803 90
+10 2 2003 100
+11 2 2203 110
+12 2 2403 120
+
+# With batches smaller than the tables, round-robin repartitioning looks
+# beneficial, but nothing may be inserted between RangeSliceExec and its scan.
+statement ok
+set datafusion.execution.batch_size = 4;
+
+query TT
+EXPLAIN SELECT count(*) FROM orders JOIN items ON o_key = i_key;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: orders.o_key = items.i_key
+05)--------TableScan: orders projection=[o_key]
+06)--------TableScan: items projection=[i_key]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_key@0, i_key@0)], projection=[]
+06)----------RangeSliceExec: key=o_key@0, split_points=[11, 22, 29]
+07)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet]]}, projection=[o_key], output_ordering=[o_key@0 ASC NULLS LAST], output_partitioning=UnknownPartitioning(4), file_type=parquet
+08)----------RangeSliceExec: key=i_key@0, split_points=[11, 22, 29]
+09)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet]]}, projection=[i_key], output_ordering=[i_key@0 ASC NULLS LAST], output_partitioning=UnknownPartitioning(4), file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query IIII
+SELECT count(*), sum(o_total), sum(i_price), count(DISTINCT o_key)
+FROM orders JOIN items ON o_key = i_key;
+----
+120 24600 246240 40
+
+statement ok
+set datafusion.execution.batch_size = 8192;
+
+# A join on two keys is sliced on the clustered one: rows that match on both
+# keys match on that one.
+query TT
+EXPLAIN SELECT count(*) FROM orders JOIN items ON o_key = i_key AND o_scatter = i_scatter;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: orders.o_key = items.i_key, orders.o_scatter = items.i_scatter
+05)--------TableScan: orders projection=[o_key, o_scatter]
+06)--------TableScan: items projection=[i_key, i_scatter]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_key@0, i_key@0), (o_scatter@1, i_scatter@1)], projection=[]
+06)----------RangeSliceExec: key=o_key@0, split_points=[11, 22, 29]
+07)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet]]}, projection=[o_key, o_scatter], output_ordering=[o_key@0 ASC NULLS LAST], output_partitioning=UnknownPartitioning(4), file_type=parquet
+08)----------RangeSliceExec: key=i_key@0, split_points=[11, 22, 29]
+09)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet]]}, projection=[i_key, i_scatter], output_ordering=[i_key@0 ASC NULLS LAST], output_partitioning=UnknownPartitioning(4), file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query II
+SELECT count(*), sum(i_price)
+FROM orders JOIN items ON o_key = i_key AND o_scatter = i_scatter;
+----
+120 246240
+
+# With filter pushdown and per-partition hash table lookups, the join's
+# dynamic filter routes each probe row to the build partition of its key
+# range, so routing on the wrong key would lose matches. The clustered key is
+# the second join key here.
+statement ok
+set datafusion.execution.parquet.pushdown_filters = true;
+
+statement ok
+set datafusion.optimizer.hash_join_inlist_pushdown_max_size = 0;
+
+query II
+SELECT count(*), sum(i_price)
+FROM orders JOIN items ON o_scatter = i_scatter AND o_key = i_key;
+----
+120 246240
+
+query II
+SELECT count(*), count(i_key)
+FROM orders LEFT JOIN items ON o_scatter = i_scatter AND o_key = i_key;
+----
+121 120
+
+statement ok
+set datafusion.execution.parquet.pushdown_filters = false;
+
+statement ok
+set datafusion.optimizer.hash_join_inlist_pushdown_max_size = 131072;
+
+# A key that is not clustered keeps hash repartitioning.
+query TT
+EXPLAIN SELECT count(*) FROM orders JOIN items ON o_scatter = i_scatter;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: orders.o_scatter = items.i_scatter
+05)--------TableScan: orders projection=[o_scatter]
+06)--------TableScan: items projection=[i_scatter]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_scatter@0, i_scatter@0)], projection=[]
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet]]}, projection=[o_scatter], file_type=parquet
+08)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet]]}, projection=[i_scatter], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+
+
+# Statistics are only used when the file stores the key in the table's type.
+# Here the files hold Int64 but both tables declare the key as INT, so the
+# key is a plain column on both sides.
+statement ok
+CREATE EXTERNAL TABLE orders_int (o_key INT, o_total BIGINT, o_scatter BIGINT)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/infer_range_partitioning/orders.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE items_int (i_key INT, i_line BIGINT, i_price BIGINT, i_scatter BIGINT)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/infer_range_partitioning/items.parquet';
+
+query TT
+EXPLAIN SELECT count(*) FROM orders_int JOIN items_int ON o_key = i_key;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: orders_int.o_key = items_int.i_key
+05)--------TableScan: orders_int projection=[o_key]
+06)--------TableScan: items_int projection=[i_key]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_key@0, i_key@0)], projection=[]
+07)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/orders.parquet]]}, projection=[o_key], output_ordering=[o_key@0 ASC NULLS LAST], file_type=parquet
+08)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/infer_range_partitioning/items.parquet]]}, projection=[i_key], output_ordering=[i_key@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query I
+SELECT count(*) FROM orders_int JOIN items_int ON o_key = i_key;
+----
+120
+
+statement ok
+DROP TABLE orders_int;
+
+statement ok
+DROP TABLE items_int;
+
+statement ok
+set datafusion.optimizer.infer_range_partitioning = false;
+
+statement ok
+set datafusion.optimizer.infer_range_partitioning_max_overlap = 0.1;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold = 4194304;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold_rows = 131072;

@@ -14,6 +14,7 @@ use crate::file::FileSource;
 use crate::file_compression_type::FileCompressionType;
 use crate::file_scan_config::FileScanConfig;
 use crate::file_sink_config::FileSinkConfig;
+use crate::row_group_statistics::RowGroupStatistics;
 
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::file_options::file_type::FileType;
@@ -170,6 +171,20 @@ pub trait FileFormat: Any + Send + Sync + fmt::Debug {
             statistics,
             ordering,
         })
+    }
+
+    /// Read the per row group bounds of `object`, in `table_schema` column order.
+    ///
+    /// Returns `Ok(None)` when the format has no such statistics. The default
+    /// implementation returns `Ok(None)`.
+    async fn infer_row_group_statistics(
+        &self,
+        _state: &dyn Session,
+        _store: &Arc<dyn ObjectStore>,
+        _table_schema: SchemaRef,
+        _object: &ObjectMeta,
+    ) -> Result<Option<Arc<RowGroupStatistics>>> {
+        Ok(None)
     }
 
     /// Take a list of files and convert it to the appropriate executor

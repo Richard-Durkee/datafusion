@@ -1843,7 +1843,8 @@ impl SessionStateBuilder {
             #[cfg(feature = "sql")]
             sql_dialect,
             optimizer: optimizer.unwrap_or_default(),
-            physical_optimizers: physical_optimizers.unwrap_or_default(),
+            physical_optimizers: physical_optimizers
+                .unwrap_or_else(default_physical_optimizer),
             query_planner: query_planner
                 .unwrap_or_else(|| Arc::new(DefaultQueryPlanner {})),
             catalog_list: catalog_list.unwrap_or_else(|| {
@@ -2670,6 +2671,28 @@ pub trait CacheFactory: Debug + Send + Sync {
         plan: LogicalPlan,
         session_state: &SessionState,
     ) -> datafusion_common::Result<LogicalPlan>;
+}
+
+/// The default physical optimizer rules, plus the rules that live in data
+/// source crates.
+fn default_physical_optimizer() -> PhysicalOptimizer {
+    #[cfg_attr(not(feature = "parquet"), expect(unused_mut))]
+    let mut optimizer = PhysicalOptimizer::default();
+    #[cfg(feature = "parquet")]
+    {
+        let position = optimizer
+            .rules
+            .iter()
+            .position(|rule| rule.name() == "EnsureRequirements")
+            .unwrap_or(optimizer.rules.len());
+        optimizer.rules.insert(
+            position,
+            Arc::new(
+                datafusion_datasource_parquet::range_partitioning::InferRangePartitioning::new(),
+            ),
+        );
+    }
+    optimizer
 }
 
 #[cfg(test)]

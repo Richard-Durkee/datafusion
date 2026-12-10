@@ -19,6 +19,9 @@ use datafusion_common::{
     ColumnStatistics, DataFusionError, HashMap, Result, ScalarValue, Statistics,
     internal_datafusion_err,
 };
+use datafusion_datasource::row_group_statistics::{
+    RowGroupColumnStatistics, RowGroupStatistics,
+};
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
 };
@@ -1256,6 +1259,84 @@ pub(crate) fn lex_ordering_to_sorting_columns(
             .transpose()
         })
         .collect()
+}
+
+/// Per row group bounds of the integer and date columns of `table_schema`.
+///
+/// Other columns, and columns whose bounds are not in Arrow's order, are
+/// `None`. Returns `None` when no column has bounds.
+pub(crate) fn row_group_statistics_from_parquet_metadata(
+    metadata: &ParquetMetaData,
+    table_schema: &SchemaRef,
+) -> Result<Option<RowGroupStatistics>> {
+    let row_groups = metadata.row_groups();
+    let file_metadata = metadata.file_metadata();
+    let missing_null_counts_as_zero = missing_null_counts_are_zero(file_metadata);
+    let mut physical_file_schema = parquet_to_arrow_schema(
+        file_metadata.schema_descr(),
+        file_metadata.key_value_metadata(),
+    )?;
+    if let Some(merged) =
+        apply_file_schema_type_coercions(table_schema, &physical_file_schema)
+    {
+        physical_file_schema = merged;
+    }
+    let leaf_resolver =
+        LeafResolver::new(file_metadata.schema_descr(), &physical_file_schema);
+
+    let columns = table_schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if !(field.data_type().is_integer()
+                || matches!(field.data_type(), DataType::Date32 | DataType::Date64))
+            {
+                return None;
+            }
+            // Statistics are in the file's type; bounds in another type (e.g.
+            // Date32 days read as Date64 milliseconds) would misplace rows.
+            if physical_file_schema
+                .field_with_name(field.name())
+                .ok()?
+                .data_type()
+                != field.data_type()
+            {
+                return None;
+            }
+            let converter = leaf_resolver
+                .converter(field.name())
+                .ok()?
+                .with_missing_null_counts_as_zero(missing_null_counts_as_zero);
+            let parquet_index = converter.parquet_column_index()?;
+            if has_untrusted_min_max_order(
+                file_metadata.schema_descr(),
+                file_metadata.column_orders().map(Vec::as_slice),
+                parquet_index,
+            ) {
+                return None;
+            }
+            let mins = converter.row_group_mins(row_groups).ok()?;
+            let maxes = converter.row_group_maxes(row_groups).ok()?;
+            let null_counts = converter
+                .row_group_null_counts(row_groups)
+                .ok()?
+                .iter()
+                .collect();
+            Some(RowGroupColumnStatistics {
+                mins,
+                maxes,
+                null_counts,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    if columns.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    Ok(Some(RowGroupStatistics {
+        num_rows: row_groups.iter().map(|rg| rg.num_rows() as u64).collect(),
+        columns,
+    }))
 }
 
 /// Extracts ordering information from Parquet metadata.

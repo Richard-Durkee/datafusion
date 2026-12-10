@@ -32,6 +32,7 @@ pub mod projection;
 /// [`FileGroup`], gated on the `proto` feature.
 #[cfg(feature = "proto")]
 mod proto;
+pub mod row_group_statistics;
 pub mod schema_adapter;
 pub mod sink;
 pub mod source;
