@@ -77,7 +77,7 @@ use tokio::sync::Semaphore;
 #[cfg(test)]
 mod spill_tests;
 
-struct ExternalSorterMetrics {
+pub(crate) struct ExternalSorterMetrics {
     /// metrics
     baseline: BaselineMetrics,
 
@@ -88,6 +88,20 @@ impl ExternalSorterMetrics {
     fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             baseline: BaselineMetrics::new(metrics, partition),
+            spill_metrics: SpillMetrics::new(metrics, partition),
+        }
+    }
+
+    /// Metrics for a sorter that runs inside another operator's stream. The
+    /// operator records its own output rows, so `baseline` should only share
+    /// its `elapsed_compute` (see [`BaselineMetrics::intermediate`]).
+    pub(crate) fn new_with_baseline(
+        metrics: &ExecutionPlanMetricsSet,
+        partition: usize,
+        baseline: BaselineMetrics,
+    ) -> Self {
+        Self {
+            baseline,
             spill_metrics: SpillMetrics::new(metrics, partition),
         }
     }
@@ -247,7 +261,7 @@ impl SortConcurrency {
 ///
 ///  in_mem_batches
 /// ```
-struct ExternalSorter {
+pub(crate) struct ExternalSorter {
     // ========================================================================
     // PROPERTIES:
     // Fields that define the sorter's configuration and remain constant
@@ -340,6 +354,32 @@ impl ExternalSorter {
         runtime: Arc<RuntimeEnv>,
     ) -> Result<Self> {
         let metrics = ExternalSorterMetrics::new(metrics, partition_id);
+        Self::new_with_metrics(
+            partition_id,
+            schema,
+            expr,
+            batch_size,
+            sort_spill_reservation_bytes,
+            sort_in_place_threshold_bytes,
+            spill_compression,
+            metrics,
+            runtime,
+        )
+    }
+
+    /// Like [`Self::new`], but with caller-provided metrics.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new_with_metrics(
+        partition_id: usize,
+        schema: SchemaRef,
+        expr: LexOrdering,
+        batch_size: usize,
+        sort_spill_reservation_bytes: usize,
+        sort_in_place_threshold_bytes: usize,
+        spill_compression: SpillCompression,
+        metrics: ExternalSorterMetrics,
+        runtime: Arc<RuntimeEnv>,
+    ) -> Result<Self> {
         let reservation = MemoryConsumer::new(format!("ExternalSorter[{partition_id}]"))
             .with_can_spill(true)
             .register(&runtime.memory_pool);
@@ -415,7 +455,7 @@ impl ExternalSorter {
     /// Appends an unsorted [`RecordBatch`] to `in_mem_batches`
     ///
     /// Updates memory usage metrics, and possibly triggers spilling to disk
-    async fn insert_batch(&mut self, input: RecordBatch) -> Result<()> {
+    pub(crate) async fn insert_batch(&mut self, input: RecordBatch) -> Result<()> {
         if input.num_rows() == 0 {
             return Ok(());
         }
@@ -441,7 +481,7 @@ impl ExternalSorter {
     ///
     /// 2. A combined streaming merge incorporating both in-memory
     ///    batches and data from spill files on disk.
-    async fn sort(&mut self) -> Result<SendableRecordBatchStream> {
+    pub(crate) async fn sort(&mut self) -> Result<SendableRecordBatchStream> {
         let other_partitions_reading = self.finish_reading_input();
         if self.spilled_before() {
             // Sort `in_mem_batches` and spill it first. If there are many
@@ -579,7 +619,7 @@ impl ExternalSorter {
         Ok(())
     }
 
-    async fn abort_in_progress_spill(&mut self) {
+    pub(crate) async fn abort_in_progress_spill(&mut self) {
         if let Some((in_progress_file, _)) = &mut self.in_progress_spill_file
             && let Err(error) = in_progress_file.abort_async().await
         {

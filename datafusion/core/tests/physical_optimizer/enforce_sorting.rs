@@ -11,9 +11,10 @@ use crate::physical_optimizer::test_utils::{
     create_test_schema, create_test_schema2, create_test_schema3, filter_exec,
     global_limit_exec, hash_join_exec, local_limit_exec, memory_exec, parquet_exec,
     parquet_exec_with_sort, projection_exec, repartition_exec, sort_exec,
-    sort_exec_with_fetch, sort_expr, sort_expr_options, sort_merge_join_exec,
-    sort_preserving_merge_exec, sort_preserving_merge_exec_with_fetch,
-    spr_repartition_exec, stream_exec, stream_exec_ordered, union_exec,
+    sort_exec_with_fetch, sort_exec_with_preserve_partitioning, sort_expr,
+    sort_expr_options, sort_merge_join_exec, sort_preserving_merge_exec,
+    sort_preserving_merge_exec_with_fetch, spr_repartition_exec, stream_exec,
+    stream_exec_ordered, union_exec,
 };
 
 use arrow::compute::{SortOptions};
@@ -94,6 +95,7 @@ fn csv_exec_sorted(
 pub(crate) struct EnforceSortingTest {
     plan: Arc<dyn ExecutionPlan>,
     repartition_sorts: bool,
+    prefer_partial_sort: bool,
 }
 
 impl EnforceSortingTest {
@@ -101,7 +103,14 @@ impl EnforceSortingTest {
         Self {
             plan,
             repartition_sorts: false,
+            prefer_partial_sort: ConfigOptions::new().optimizer.prefer_partial_sort,
         }
+    }
+
+    /// Set whether bounded inputs may use `PartialSortExec`
+    pub(crate) fn with_prefer_partial_sort(mut self, prefer_partial_sort: bool) -> Self {
+        self.prefer_partial_sort = prefer_partial_sort;
+        self
     }
 
     /// Set whether to repartition sorts
@@ -115,6 +124,7 @@ impl EnforceSortingTest {
     pub(crate) fn run(&self) -> String {
         let mut config = ConfigOptions::new();
         config.optimizer.repartition_sorts = self.repartition_sorts;
+        config.optimizer.prefer_partial_sort = self.prefer_partial_sort;
         // Pin target_partitions so snapshots stay deterministic across
         // machines with different CPU counts. Now that the underlying
         // optimizer is `EnsureRequirements` (which performs distribution
@@ -2885,6 +2895,192 @@ async fn test_not_replaced_with_partial_sort_for_unbounded_input() -> Result<()>
     Input / Optimized Plan:
     SortExec: expr=[a@0 ASC, b@1 ASC, c@2 ASC], preserve_partitioning=[false]
       StreamingTableExec: partition_sizes=1, projection=[a, b, c, d, e], infinite_source=true, output_ordering=[b@1 ASC, c@2 ASC]
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replace_with_partial_sort_bounded_input() -> Result<()> {
+    let schema = create_test_schema3()?;
+    let input =
+        parquet_exec_with_sort(schema.clone(), vec![[sort_expr("a", &schema)].into()]);
+    let physical_plan = sort_exec(
+        [sort_expr("a", &schema), sort_expr("c", &schema)].into(),
+        input,
+    );
+    let test = EnforceSortingTest::new(physical_plan.clone())
+        .with_repartition_sorts(true)
+        .with_prefer_partial_sort(true);
+    assert_snapshot!(test.run(), @r"
+    Input Plan:
+    SortExec: expr=[a@0 ASC, c@2 ASC], preserve_partitioning=[false]
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+
+    Optimized Plan:
+    PartialSortExec: expr=[a@0 ASC, c@2 ASC], common_prefix_length=[1]
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+    ");
+
+    // With the option off, a bounded input keeps the full sort.
+    let test = EnforceSortingTest::new(physical_plan)
+        .with_repartition_sorts(true)
+        .with_prefer_partial_sort(false);
+    assert_snapshot!(test.run(), @r"
+    Input / Optimized Plan:
+    SortExec: expr=[a@0 ASC, c@2 ASC], preserve_partitioning=[false]
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replace_with_partial_sort_bounded_input_with_fetch() -> Result<()> {
+    // TopK already stops early on a sorted prefix and keeps only `fetch` rows,
+    // so a sort with a fetch over a bounded input is left alone.
+    let schema = create_test_schema3()?;
+    let input =
+        parquet_exec_with_sort(schema.clone(), vec![[sort_expr("a", &schema)].into()]);
+    let physical_plan = sort_exec_with_fetch(
+        [sort_expr("a", &schema), sort_expr("c", &schema)].into(),
+        Some(10),
+        input,
+    );
+    let test = EnforceSortingTest::new(physical_plan)
+        .with_repartition_sorts(true)
+        .with_prefer_partial_sort(true);
+    assert_snapshot!(test.run(), @r"
+    Input / Optimized Plan:
+    SortExec: TopK(fetch=10), expr=[a@0 ASC, c@2 ASC], preserve_partitioning=[false], sort_prefix=[a@0 ASC]
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replace_with_partial_sort_bounded_input_no_common_prefix() -> Result<()> {
+    let schema = create_test_schema3()?;
+    let input =
+        parquet_exec_with_sort(schema.clone(), vec![[sort_expr("b", &schema)].into()]);
+    let physical_plan = sort_exec(
+        [sort_expr("a", &schema), sort_expr("b", &schema)].into(),
+        input,
+    );
+    let test = EnforceSortingTest::new(physical_plan)
+        .with_repartition_sorts(true)
+        .with_prefer_partial_sort(true);
+    assert_snapshot!(test.run(), @r"
+    Input / Optimized Plan:
+    SortExec: expr=[a@0 ASC, b@1 ASC], preserve_partitioning=[false]
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[b@1 ASC], file_type=parquet
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replace_with_partial_sort_bounded_constant_then_sorted_prefix() -> Result<()>
+{
+    // `b = 1` is constant, so `b` is dropped from the sort and the input
+    // order on `a` is the satisfied prefix.
+    let schema = create_test_schema3()?;
+    let predicate = Arc::new(BinaryExpr::new(
+        col("b", &schema)?,
+        Operator::Eq,
+        Arc::new(datafusion_physical_expr::expressions::Literal::new(
+            datafusion_common::ScalarValue::Int32(Some(1)),
+        )),
+    ));
+    let input = filter_exec(
+        predicate,
+        parquet_exec_with_sort(schema.clone(), vec![[sort_expr("a", &schema)].into()]),
+    );
+    let physical_plan = sort_exec(
+        [
+            sort_expr("b", &schema),
+            sort_expr("a", &schema),
+            sort_expr("c", &schema),
+        ]
+        .into(),
+        input,
+    );
+    let test = EnforceSortingTest::new(physical_plan)
+        .with_repartition_sorts(true)
+        .with_prefer_partial_sort(true);
+    assert_snapshot!(test.run(), @r"
+    Input Plan:
+    SortExec: expr=[b@1 ASC, a@0 ASC, c@2 ASC], preserve_partitioning=[false]
+      FilterExec: b@1 = 1
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+
+    Optimized Plan:
+    SortPreservingMergeExec: [b@1 ASC, a@0 ASC, c@2 ASC]
+      PartialSortExec: expr=[a@0 ASC, c@2 ASC], common_prefix_length=[1]
+        FilterExec: b@1 = 1
+          RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true
+            DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replace_with_partial_sort_bounded_equivalent_columns() -> Result<()> {
+    // `a = c` makes `c` equivalent to the sorted column `a`.
+    let schema = create_test_schema3()?;
+    let predicate = Arc::new(BinaryExpr::new(
+        col("a", &schema)?,
+        Operator::Eq,
+        col("c", &schema)?,
+    ));
+    let input = filter_exec(
+        predicate,
+        parquet_exec_with_sort(schema.clone(), vec![[sort_expr("a", &schema)].into()]),
+    );
+    let physical_plan = sort_exec(
+        [sort_expr("c", &schema), sort_expr("d", &schema)].into(),
+        input,
+    );
+    let test = EnforceSortingTest::new(physical_plan)
+        .with_repartition_sorts(true)
+        .with_prefer_partial_sort(true);
+    assert_snapshot!(test.run(), @r"
+    Input Plan:
+    SortExec: expr=[c@2 ASC, d@3 ASC], preserve_partitioning=[false]
+      FilterExec: a@0 = c@2
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+
+    Optimized Plan:
+    SortPreservingMergeExec: [c@2 ASC, d@3 ASC]
+      PartialSortExec: expr=[a@0 ASC, d@3 ASC], common_prefix_length=[1]
+        FilterExec: a@0 = c@2
+          RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true
+            DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replace_with_partial_sort_bounded_preserve_partitioning() -> Result<()> {
+    let schema = create_test_schema3()?;
+    let input =
+        parquet_exec_with_sort(schema.clone(), vec![[sort_expr("a", &schema)].into()]);
+    let physical_plan = sort_preserving_merge_exec(
+        [sort_expr("a", &schema), sort_expr("c", &schema)].into(),
+        sort_exec_with_preserve_partitioning(
+            [sort_expr("a", &schema), sort_expr("c", &schema)].into(),
+            input,
+        ),
+    );
+    let test = EnforceSortingTest::new(physical_plan)
+        .with_repartition_sorts(true)
+        .with_prefer_partial_sort(true);
+    assert_snapshot!(test.run(), @r"
+    Input Plan:
+    SortPreservingMergeExec: [a@0 ASC, c@2 ASC]
+      SortExec: expr=[a@0 ASC, c@2 ASC], preserve_partitioning=[true]
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
+
+    Optimized Plan:
+    PartialSortExec: expr=[a@0 ASC, c@2 ASC], common_prefix_length=[1]
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], output_ordering=[a@0 ASC], file_type=parquet
     ");
     Ok(())
 }

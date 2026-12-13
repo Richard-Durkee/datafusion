@@ -43,6 +43,7 @@ use crate::utils::{
 };
 
 use datafusion_common::Result;
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::plan_err;
 use datafusion_common::tree_node::Transformed;
 use datafusion_physical_expr::{Distribution, Partitioning};
@@ -179,12 +180,31 @@ fn update_coalesce_ctx_children(
     };
 }
 
-/// Only interested with [`SortExec`]s and their unbounded children.
-/// If the plan is not a [`SortExec`] or its child is not unbounded, returns the original plan.
-/// Otherwise, by checking the requirement satisfaction searches for a replacement chance.
-/// If there's one replaces the [`SortExec`] plan with a [`PartialSortExec`]
+/// Replaces a [`SortExec`] over an unbounded input with a [`PartialSortExec`]
+/// when the input is already ordered by a prefix of the sort keys.
+///
+/// See [`replace_with_partial_sort_with_config`], which also handles bounded
+/// inputs when `datafusion.optimizer.prefer_partial_sort` is set.
 pub fn replace_with_partial_sort(
     plan: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut config = ConfigOptions::new();
+    config.optimizer.prefer_partial_sort = false;
+    replace_with_partial_sort_with_config(plan, &config)
+}
+
+/// Replaces a [`SortExec`] with a [`PartialSortExec`] when the sort input is
+/// already ordered by a prefix of the sort keys, so the operator only has to
+/// sort the rows of each prefix group.
+///
+/// This always applies to unbounded inputs, where a full sort could never
+/// produce output. For bounded inputs it applies only when
+/// `datafusion.optimizer.prefer_partial_sort` is set, the sort has no fetch
+/// (`TopK` already stops early on a sorted prefix and keeps only `fetch`
+/// rows).
+pub fn replace_with_partial_sort_with_config(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let Some(sort_plan) = plan.downcast_ref::<SortExec>() else {
         return Ok(plan);
@@ -192,7 +212,10 @@ pub fn replace_with_partial_sort(
 
     // It's safe to get first child of the SortExec
     let child = Arc::clone(sort_plan.children()[0]);
-    if !child.boundedness().is_unbounded() {
+    let unbounded = child.boundedness().is_unbounded();
+    if !unbounded
+        && (!config.optimizer.prefer_partial_sort || sort_plan.fetch().is_some())
+    {
         return Ok(plan);
     }
 
@@ -202,23 +225,26 @@ pub fn replace_with_partial_sort(
     let sort_exprs = sort_plan.expr().clone();
 
     let mut common_prefix_length = 0;
-    while child_eq_properties
-        .ordering_satisfy(sort_exprs[0..=common_prefix_length].iter().cloned())?
+    while common_prefix_length < sort_exprs.len()
+        && child_eq_properties
+            .ordering_satisfy(sort_exprs[0..=common_prefix_length].iter().cloned())?
     {
         common_prefix_length += 1;
     }
-    if common_prefix_length > 0 {
-        return Ok(Arc::new(
-            PartialSortExec::new(
-                sort_exprs,
-                Arc::clone(sort_plan.input()),
-                common_prefix_length,
-            )
-            .with_preserve_partitioning(sort_plan.preserve_partitioning())
-            .with_fetch(sort_plan.fetch()),
-        ));
+    // A fully satisfied ordering needs no sort at all; leave it to `SortExec`,
+    // which passes its input through in that case.
+    if common_prefix_length == 0 || common_prefix_length == sort_exprs.len() {
+        return Ok(plan);
     }
-    Ok(plan)
+    Ok(Arc::new(
+        PartialSortExec::new(
+            sort_exprs,
+            Arc::clone(sort_plan.input()),
+            common_prefix_length,
+        )
+        .with_preserve_partitioning(sort_plan.preserve_partitioning())
+        .with_fetch(sort_plan.fetch()),
+    ))
 }
 
 /// Transform [`CoalescePartitionsExec`] + [`SortExec`] cascades into [`SortExec`]

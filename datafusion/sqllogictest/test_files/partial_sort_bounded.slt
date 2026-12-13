@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for `PartialSortExec` over bounded inputs that are already ordered by a
+# prefix of the sort keys (`datafusion.optimizer.prefer_partial_sort`, off by
+# default).
+# Every result is checked against the full sort (`prefer_partial_sort = false`).
+
+# Result sets of more than 100 values are hashed, which keeps their order.
+hash-threshold 100
+
+statement ok
+SET datafusion.execution.target_partitions = 1
+
+statement ok
+SET datafusion.execution.batch_size = 128
+
+statement ok
+SET datafusion.optimizer.prefer_partial_sort = true
+
+# Three files ordered by `a`, with 4 (skewed), 2000 and 20000 (unique)
+# distinct values of `a`. `b` is not ordered.
+statement ok
+COPY (
+  SELECT value / 5000 AS a, (value * 7919) % 1009 AS b, CAST(value AS VARCHAR) AS c
+  FROM generate_series(0, 19999) ORDER BY a
+) TO 'test_files/scratch/partial_sort_bounded/skewed/0.parquet';
+
+statement ok
+COPY (
+  SELECT value / 10 AS a, (value * 7919) % 1009 AS b, CAST(value AS VARCHAR) AS c
+  FROM generate_series(0, 19999) ORDER BY a
+) TO 'test_files/scratch/partial_sort_bounded/mid/0.parquet';
+
+statement ok
+COPY (
+  SELECT value AS a, (value * 7919) % 1009 AS b, CAST(value AS VARCHAR) AS c
+  FROM generate_series(0, 19999) ORDER BY a
+) TO 'test_files/scratch/partial_sort_bounded/unique/0.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE skewed (a BIGINT, b BIGINT, c VARCHAR)
+STORED AS PARQUET WITH ORDER (a ASC)
+LOCATION 'test_files/scratch/partial_sort_bounded/skewed/';
+
+statement ok
+CREATE EXTERNAL TABLE mid (a BIGINT, b BIGINT, c VARCHAR)
+STORED AS PARQUET WITH ORDER (a ASC)
+LOCATION 'test_files/scratch/partial_sort_bounded/mid/';
+
+statement ok
+CREATE EXTERNAL TABLE uniq (a BIGINT, b BIGINT, c VARCHAR)
+STORED AS PARQUET WITH ORDER (a ASC)
+LOCATION 'test_files/scratch/partial_sort_bounded/unique/';
+
+# A sort that extends the declared order uses PartialSortExec.
+query TT
+EXPLAIN SELECT a, b, c FROM skewed ORDER BY a, b, c;
+----
+logical_plan
+01)Sort: skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST, skewed.c ASC NULLS LAST
+02)--TableScan: skewed projection=[a, b, c]
+physical_plan
+01)PartialSortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST, c@2 ASC NULLS LAST], common_prefix_length=[1]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/skewed/0.parquet]]}, projection=[a, b, c], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
+
+# A sort with a LIMIT keeps the TopK sort, which already stops early.
+query TT
+EXPLAIN SELECT a, b, c FROM skewed ORDER BY a, b LIMIT 5;
+----
+logical_plan
+01)Sort: skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST, fetch=5
+02)--TableScan: skewed projection=[a, b, c]
+physical_plan
+01)SortExec: TopK(fetch=5), expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], preserve_partitioning=[false], sort_prefix=[a@0 ASC NULLS LAST]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/skewed/0.parquet]]}, projection=[a, b, c], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+# A sort that does not start with the declared order keeps the full sort.
+query TT
+EXPLAIN SELECT a, b, c FROM skewed ORDER BY b, a;
+----
+logical_plan
+01)Sort: skewed.b ASC NULLS LAST, skewed.a ASC NULLS LAST
+02)--TableScan: skewed projection=[a, b, c]
+physical_plan
+01)SortExec: expr=[b@1 ASC NULLS LAST, a@0 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/skewed/0.parquet]]}, projection=[a, b, c], file_type=parquet, sort_order_for_reorder=[b@1 ASC NULLS LAST, a@0 ASC NULLS LAST]
+
+# `a = 1` makes `a` constant, so it is dropped from the sort and no ordered prefix is left.
+query TT
+EXPLAIN SELECT a, b, c FROM skewed WHERE a = 1 ORDER BY a, b, c;
+----
+logical_plan
+01)Sort: skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST, skewed.c ASC NULLS LAST
+02)--Filter: skewed.a = Int64(1)
+03)----TableScan: skewed projection=[a, b, c], partial_filters=[skewed.a = Int64(1)]
+physical_plan
+01)SortExec: expr=[b@1 ASC NULLS LAST, c@2 ASC NULLS LAST], preserve_partitioning=[false]
+02)--FilterExec: a@0 = 1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/skewed/0.parquet]]}, projection=[a, b, c], file_type=parquet, predicate=a@0 = 1, sort_order_for_reorder=[b@1 ASC NULLS LAST, c@2 ASC NULLS LAST], pruning_predicate=a_null_count@2 != row_count@3 AND a_min@0 <= 1 AND 1 <= a_max@1, required_guarantees=[a in (1)]
+
+# Descending order on the prefix cannot use the ascending file order.
+query TT
+EXPLAIN SELECT a, b FROM skewed ORDER BY a DESC, b;
+----
+logical_plan
+01)Sort: skewed.a DESC NULLS FIRST, skewed.b ASC NULLS LAST
+02)--TableScan: skewed projection=[a, b]
+physical_plan
+01)SortExec: expr=[a@0 DESC, b@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/skewed/0.parquet]]}, projection=[a, b], file_type=parquet, sort_order_for_reorder=[a@0 DESC, b@1 ASC NULLS LAST], reverse_row_groups=true
+
+# Full sort results, for comparison.
+statement ok
+SET datafusion.optimizer.prefer_partial_sort = false;
+
+query TT
+EXPLAIN SELECT a, b, c FROM skewed ORDER BY a, b, c;
+----
+logical_plan
+01)Sort: skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST, skewed.c ASC NULLS LAST
+02)--TableScan: skewed projection=[a, b, c]
+physical_plan
+01)SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST, c@2 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/skewed/0.parquet]]}, projection=[a, b, c], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
+
+query IIT
+SELECT a, b, c FROM skewed ORDER BY a, b, c;
+----
+60000 values hashing to 98f4c5ac8a1b8b1bfa6d26c697e154e7
+
+query IIT
+SELECT a, b, c FROM mid ORDER BY a, b DESC, c;
+----
+60000 values hashing to a5d0877cd209147779fed98bfb9dfba8
+
+query IIT
+SELECT a, b, c FROM uniq ORDER BY a, b, c;
+----
+60000 values hashing to 8c98fe2e7c40f09257ccaed6ae070c1f
+
+query IIT
+SELECT a, b, c FROM skewed ORDER BY a, b, c LIMIT 7;
+----
+0 0 0
+0 0 1009
+0 0 2018
+0 0 3027
+0 0 4036
+0 1 1253
+0 1 2262
+
+statement ok
+SET datafusion.optimizer.prefer_partial_sort = true;
+
+# The same queries with PartialSortExec return the same rows in the same order.
+query IIT
+SELECT a, b, c FROM skewed ORDER BY a, b, c;
+----
+60000 values hashing to 98f4c5ac8a1b8b1bfa6d26c697e154e7
+
+query IIT
+SELECT a, b, c FROM mid ORDER BY a, b DESC, c;
+----
+60000 values hashing to a5d0877cd209147779fed98bfb9dfba8
+
+query IIT
+SELECT a, b, c FROM uniq ORDER BY a, b, c;
+----
+60000 values hashing to 8c98fe2e7c40f09257ccaed6ae070c1f
+
+query IIT
+SELECT a, b, c FROM skewed ORDER BY a, b, c LIMIT 7;
+----
+0 0 0
+0 0 1009
+0 0 2018
+0 0 3027
+0 0 4036
+0 1 1253
+0 1 2262
+
+# A window that needs (a, b) relies on the input order. Count the rows where
+# the previous row sorts after the current one: there must be none.
+query TT
+EXPLAIN SELECT count(*) FROM (
+  SELECT a, b, lag(a) OVER (ORDER BY a, b) AS pa, lag(b) OVER (ORDER BY a, b) AS pb
+  FROM skewed
+) WHERE pa > a OR (pa = a AND pb > b);
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Filter: skewed.a < lag(skewed.a) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW OR skewed.a = lag(skewed.a) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AND skewed.b < lag(skewed.b) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+05)--------WindowAggr: windowExpr=[[lag(skewed.a) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, lag(skewed.b) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+06)----------TableScan: skewed projection=[a, b]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))]
+03)----FilterExec: a@0 < lag(skewed.a) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 OR a@0 = lag(skewed.a) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 AND b@1 < lag(skewed.b) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3, projection=[]
+04)------BoundedWindowAggExec: wdw=[lag(skewed.a) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "lag(skewed.a) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Int64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, lag(skewed.b) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "lag(skewed.b) ORDER BY [skewed.a ASC NULLS LAST, skewed.b ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Int64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+05)--------PartialSortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], common_prefix_length=[1]
+06)----------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/skewed/0.parquet]]}, projection=[a, b], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
+
+query I
+SELECT count(*) FROM (
+  SELECT a, b, lag(a) OVER (ORDER BY a, b) AS pa, lag(b) OVER (ORDER BY a, b) AS pb
+  FROM skewed
+) WHERE pa > a OR (pa = a AND pb > b);
+----
+0
+
+query I
+SELECT count(*) FROM (
+  SELECT a, b, lag(a) OVER (ORDER BY a, b) AS pa, lag(b) OVER (ORDER BY a, b) AS pb
+  FROM uniq
+) WHERE pa > a OR (pa = a AND pb > b);
+----
+0
+
+# Equivalent columns: `d` equals `a`, so the input is also ordered by `d`.
+query TT
+EXPLAIN SELECT d, b FROM (SELECT a AS d, b FROM mid) ORDER BY d, b;
+----
+logical_plan
+01)Sort: d ASC NULLS LAST, mid.b ASC NULLS LAST
+02)--Projection: mid.a AS d, mid.b
+03)----TableScan: mid projection=[a, b]
+physical_plan
+01)ProjectionExec: expr=[a@0 as d, b@1 as b]
+02)--PartialSortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], common_prefix_length=[1]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/mid/0.parquet]]}, projection=[a, b], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
+
+query I
+SELECT count(*) FROM (
+  SELECT d, b, lag(d) OVER (ORDER BY d, b) AS pd, lag(b) OVER (ORDER BY d, b) AS pb
+  FROM (SELECT a AS d, b FROM mid)
+) WHERE pd > d OR (pd = d AND pb > b);
+----
+0
+
+# ==================================================================================
+# Under a memory limit, a skewed prefix falls back to the spilling sort.
+# ==================================================================================
+
+statement ok
+SET datafusion.execution.sort_spill_reservation_bytes = 10240;
+
+statement ok
+SET datafusion.runtime.memory_limit = '120K';
+
+# Each prefix group of `skewed` is 5000 rows (about 80 KB of `a` and `b`), so it
+# does not fit with its sorted copy. The partial sort falls back once and spills.
+query TT
+EXPLAIN ANALYZE SELECT a, b FROM skewed ORDER BY a, b;
+----
+Plan with Metrics
+01)PartialSortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], common_prefix_length=[1], metrics=[output_rows=20.00 K,<slt:ignore>spilled_rows=20.00 K, full_sort_fallbacks=1]
+<slt:ignore>
+
+query II
+SELECT a, b FROM skewed ORDER BY a, b;
+----
+40000 values hashing to 505c8b0c6e5fe5e8f11cdce0c2b404c8
+
+# Small prefix groups fit and do not fall back or spill.
+query TT
+EXPLAIN ANALYZE SELECT a, b FROM mid ORDER BY a, b DESC;
+----
+Plan with Metrics
+01)PartialSortExec: expr=[a@0 ASC NULLS LAST, b@1 DESC], common_prefix_length=[1], metrics=[output_rows=20.00 K,<slt:ignore>output_batches=<slt:ignore>, full_sort_fallbacks=0]
+<slt:ignore>
+
+query II
+SELECT a, b FROM mid ORDER BY a, b DESC;
+----
+40000 values hashing to 5387e574b76e43e05ab52b4dacd62ab2
+
+statement ok
+RESET datafusion.runtime.memory_limit;
+
+statement ok
+RESET datafusion.execution.sort_spill_reservation_bytes;
+
+# The same results without a memory limit.
+query II
+SELECT a, b FROM skewed ORDER BY a, b;
+----
+40000 values hashing to 505c8b0c6e5fe5e8f11cdce0c2b404c8
+
+query II
+SELECT a, b FROM mid ORDER BY a, b DESC;
+----
+40000 values hashing to 5387e574b76e43e05ab52b4dacd62ab2
+
+statement ok
+SET datafusion.optimizer.prefer_partial_sort = false;
+
+query II
+SELECT a, b FROM skewed ORDER BY a, b;
+----
+40000 values hashing to 505c8b0c6e5fe5e8f11cdce0c2b404c8
+
+query II
+SELECT a, b FROM mid ORDER BY a, b DESC;
+----
+40000 values hashing to 5387e574b76e43e05ab52b4dacd62ab2
+
+statement ok
+SET datafusion.optimizer.prefer_partial_sort = true;
+
+# ==================================================================================
+# Multiple partitions: each file is ordered by `a`, and each partition is
+# partially sorted before the merge.
+# ==================================================================================
+
+statement ok
+COPY (
+  SELECT value / 50 AS a, (value * 7919) % 1009 AS b
+  FROM generate_series(0, 9999) WHERE value % 2 = 0 ORDER BY a
+) TO 'test_files/scratch/partial_sort_bounded/multi/0.parquet';
+
+statement ok
+COPY (
+  SELECT value / 50 AS a, (value * 7919) % 1009 AS b
+  FROM generate_series(0, 9999) WHERE value % 2 = 1 ORDER BY a
+) TO 'test_files/scratch/partial_sort_bounded/multi/1.parquet';
+
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+statement ok
+CREATE EXTERNAL TABLE multi (a BIGINT, b BIGINT)
+STORED AS PARQUET WITH ORDER (a ASC)
+LOCATION 'test_files/scratch/partial_sort_bounded/multi/';
+
+query TT
+EXPLAIN SELECT a, b FROM multi ORDER BY a, b;
+----
+logical_plan
+01)Sort: multi.a ASC NULLS LAST, multi.b ASC NULLS LAST
+02)--TableScan: multi projection=[a, b]
+physical_plan
+01)SortPreservingMergeExec: [a@0 ASC NULLS LAST, b@1 ASC NULLS LAST]
+02)--PartialSortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC NULLS LAST], common_prefix_length=[1]
+03)----DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/multi/0.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/partial_sort_bounded/multi/1.parquet]]}, projection=[a, b], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
+
+query II
+SELECT a, b FROM multi ORDER BY a, b;
+----
+20000 values hashing to 72890b169dfe805c05731ac0f26e857f
+
+statement ok
+SET datafusion.optimizer.prefer_partial_sort = false;
+
+query II
+SELECT a, b FROM multi ORDER BY a, b;
+----
+20000 values hashing to 72890b169dfe805c05731ac0f26e857f
+
+statement ok
+RESET datafusion.optimizer.prefer_partial_sort;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+DROP TABLE skewed;
+
+statement ok
+DROP TABLE mid;
+
+statement ok
+DROP TABLE uniq;
+
+statement ok
+DROP TABLE multi;
+
+statement ok
+RESET datafusion.catalog.create_default_catalog_and_schema;

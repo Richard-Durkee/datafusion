@@ -1828,6 +1828,18 @@ config_namespace! {
         /// `RepartitionExec` even if this requires subsequently resorting data using a `SortExec`.
         pub prefer_existing_sort: bool, default = false
 
+        /// When true, a sort over a bounded input that is already ordered by a
+        /// prefix of the sort keys (for example, files declared `WITH ORDER`)
+        /// uses `PartialSortExec`, which sorts one prefix group at a time and
+        /// streams its output, instead of `SortExec`, which buffers the whole
+        /// input. If a prefix group does not fit in memory, `PartialSortExec`
+        /// falls back to the spilling sort for the rest of its input.
+        /// Sorts with a fetch (TopK) are not changed. Unbounded inputs always
+        /// use `PartialSortExec` when possible, regardless of this setting.
+        /// Off by default because `PartialSortExec` cannot yet be serialized
+        /// with `datafusion-proto`.
+        pub prefer_partial_sort: bool, default = false
+
         /// When set to true, the logical plan optimizer will produce warning
         /// messages if any optimization rules produce errors and then proceed to the next
         /// rule. When set to false, any rules that produce errors will cause the query to fail

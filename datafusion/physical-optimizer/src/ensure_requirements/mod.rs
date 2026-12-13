@@ -239,7 +239,7 @@ impl PhysicalOptimizerRule for EnsureRequirements {
         // 3a: Parallelize sorts (Coalesce+Sort → SPM+Sort)
         use super::enforce_sorting::{
             PlanWithCorrespondingCoalescePartitions, parallelize_sorts,
-            replace_with_partial_sort,
+            replace_with_partial_sort_with_config,
         };
         let plan = if config.optimizer.repartition_sorts {
             let ctx = PlanWithCorrespondingCoalescePartitions::new_default(sort_ctx.plan);
@@ -271,7 +271,11 @@ impl PhysicalOptimizerRule for EnsureRequirements {
         // 3d: Partial sort
         adjusted
             .plan
-            .transform_up(|p| Ok(Transformed::yes(replace_with_partial_sort(p)?)))
+            .transform_up(|p| {
+                Ok(Transformed::yes(replace_with_partial_sort_with_config(
+                    p, config,
+                )?))
+            })
             .data()
     }
 
