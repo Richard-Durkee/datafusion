@@ -143,7 +143,7 @@ pub(crate) struct InitialDecoderState {
 /// Runtime row-group pruner driven by a dynamic predicate (e.g. the
 /// threshold expression a `TopK` operator pushes down).
 ///
-/// Mirrors the [`FilePruner`](datafusion_pruning::FilePruner) pattern at
+/// Mirrors the [`FilePruner`](datafusion_datasource::file_pruner::FilePruner) pattern at
 /// the row-group level: subscribes once to every still-incomplete dynamic
 /// filter inside the predicate via
 /// [`DynamicFilterTracker`](datafusion_physical_expr::expressions::DynamicFilterTracker)

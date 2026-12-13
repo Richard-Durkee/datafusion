@@ -1677,6 +1677,11 @@ config_namespace! {
         /// into the file scan phase.
         pub enable_topk_dynamic_filter_pushdown: bool, default = true
 
+        /// When set to true, in-memory scans (such as `MemTable`) keep min/max
+        /// zone maps per 8192-row zone and use them, together with pushed down
+        /// static and dynamic filters, to skip zones that cannot match.
+        pub enable_memory_zone_maps: bool, default = true
+
         /// When set to true, uncorrelated scalar subqueries are
         /// left in the logical plan and executed by `ScalarSubqueryExec` during
         /// physical execution. When set to false, all scalar subqueries

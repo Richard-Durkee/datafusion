@@ -6,25 +6,43 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::fmt::Debug;
+use std::fmt::Write as _;
 use std::ops::Deref;
 use std::slice::from_ref;
 use std::sync::Arc;
 
 use crate::sink::DataSink;
 use crate::source::{DataSource, DataSourceExec};
+use crate::zone_map::{
+    MIN_ZONES_FOR_DYNAMIC_FILTERS, ZONE_ROWS, Zone, ZoneMapCache, ZonePruner,
+    column_is_clustered, partition_zones, worth_zone_maps, zone_scan_order,
+};
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::compute::SortOptions;
 use arrow::datatypes::{Schema, SchemaRef};
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     Result, ScalarValue, assert_or_internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
+use datafusion_expr::Operator;
 use datafusion_physical_expr::equivalence::project_orderings;
+use datafusion_physical_expr::expressions::{BinaryExpr, Column};
 use datafusion_physical_expr::projection::ProjectionExprs;
-use datafusion_physical_expr::utils::collect_columns;
-use datafusion_physical_expr::{EquivalenceProperties, LexOrdering};
+use datafusion_physical_expr::utils::{collect_columns, conjunction};
+use datafusion_physical_expr::{
+    DynamicFilterTracking, EquivalenceProperties, LexOrdering, PhysicalSortExpr,
+};
+use datafusion_physical_plan::SortOrderPushdownResult;
+use datafusion_physical_plan::filter_pushdown::{FilterPushdownPropagation, PushedDown};
 use datafusion_physical_plan::memory::MemoryStream;
+use datafusion_physical_plan::metrics::{
+    ExecutionPlanMetricsSet, MetricBuilder, MetricType,
+};
 use datafusion_physical_plan::projection::{
     all_alias_free_columns, new_projections_for_columns,
 };
@@ -41,7 +59,7 @@ use itertools::Itertools;
 use tokio::sync::RwLock;
 
 /// Data source configuration for reading in-memory batches of data
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MemorySourceConfig {
     /// The partitions to query.
     ///
@@ -60,14 +78,87 @@ pub struct MemorySourceConfig {
     /// The maximum number of records to read from this plan. If `None`,
     /// all records after filtering are returned.
     fetch: Option<usize>,
+    /// Filters pushed down from parents, in terms of [`Self::schema`] (not
+    /// the projected schema). Used only to skip zones; the filters
+    /// themselves stay above this source.
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Zone maps of the batches, shared with the table that owns them.
+    /// Zone maps are used only when a cache is set: building them costs
+    /// about one pass over a column, which pays off only across queries.
+    zone_map_cache: Option<Arc<ZoneMapCache>>,
+    /// Scan zones in the order of this column of [`Self::schema`], set when
+    /// a parent `TopK` asks for an ordering the source does not guarantee.
+    zone_order: Option<(usize, SortOptions)>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+// Leaves out the zone map cache and metrics: they are runtime state, not
+// part of the plan, and are not serialized.
+impl Debug for MemorySourceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemorySourceConfig")
+            .field("partitions", &self.partitions)
+            .field("schema", &self.schema)
+            .field("projected_schema", &self.projected_schema)
+            .field("projection", &self.projection)
+            .field("sort_information", &self.sort_information)
+            .field("show_sizes", &self.show_sizes)
+            .field("fetch", &self.fetch)
+            .field("predicate", &self.predicate)
+            .field("zone_order", &self.zone_order)
+            .finish()
+    }
 }
 
 impl DataSource for MemorySourceConfig {
     fn open(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let enabled = context
+            .session_config()
+            .options()
+            .optimizer
+            .enable_memory_zone_maps;
+        // With a fetch, the rows returned are the first `fetch` rows before
+        // any parent filter, so skipping or reordering zones would change them.
+        if let (true, None, Some(cache)) = (enabled, self.fetch, &self.zone_map_cache)
+            && (self.predicate.is_some() || self.zone_order.is_some())
+        {
+            let batches = self.partitions[partition].clone();
+            let zones = partition_zones(&batches);
+            let pruner = self.predicate.as_ref().map(|predicate| {
+                ZonePruner::new(
+                    Arc::clone(predicate),
+                    Arc::clone(&self.schema),
+                    zones.len(),
+                    Arc::clone(cache),
+                    MetricBuilder::new(&self.metrics)
+                        .with_type(MetricType::Summary)
+                        .pruning_metrics("zones_pruned_statistics", partition),
+                    MetricBuilder::new(&self.metrics)
+                        .counter("zone_predicate_errors", partition),
+                )
+            });
+            return Ok(Box::pin(cooperative(ZonedMemoryStream {
+                batches,
+                zones,
+                order: None,
+                // Ordering zones pays off only when a TopK above narrows a
+                // dynamic filter as it goes; a full sort pushes no filter.
+                zone_order: self.zone_order.filter(|_| {
+                    self.predicate.as_ref().is_some_and(|p| {
+                        DynamicFilterTracking::classify(p).contains_dynamic_filter()
+                    })
+                }),
+                cache: Arc::clone(cache),
+                next: 0,
+                pruner,
+                schema: Arc::clone(&self.projected_schema),
+                projection: self.projection.clone(),
+            })));
+        }
         Ok(Box::pin(cooperative(
             MemoryStream::try_new(
                 self.partitions[partition].clone(),
@@ -98,9 +189,16 @@ impl DataSource for MemorySourceConfig {
                     format!(", {constraints}")
                 };
 
-                let limit = self
+                let mut limit = self
                     .fetch
                     .map_or(String::new(), |limit| format!(", fetch={limit}"));
+                if let Some(predicate) = &self.predicate {
+                    let _ = write!(limit, ", zone_map_predicate={predicate}");
+                }
+                if let Some((col, options)) = &self.zone_order {
+                    let name = self.schema.field(*col).name();
+                    let _ = write!(limit, ", zone_scan_order=[{name} {options}]");
+                }
                 if self.show_sizes {
                     write!(
                         f,
@@ -159,11 +257,15 @@ impl DataSource for MemorySourceConfig {
         };
 
         if let Some(repartitioned) = maybe_repartitioned {
-            Ok(Some(Arc::new(Self::try_new(
+            let mut source = Self::try_new(
                 &repartitioned,
                 self.original_schema(),
                 self.projection.clone(),
-            )?)))
+            )?;
+            source.predicate.clone_from(&self.predicate);
+            source.zone_map_cache.clone_from(&self.zone_map_cache);
+            source.zone_order = self.zone_order;
+            Ok(Some(Arc::new(source)))
         } else {
             Ok(None)
         }
@@ -252,9 +354,118 @@ impl DataSource for MemorySourceConfig {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+        match &self.predicate {
+            Some(predicate) => f(predicate),
+            None => Ok(TreeNodeRecursion::Continue),
+        }
+    }
+
+    fn metrics(&self) -> ExecutionPlanMetricsSet {
+        if self.uses_zone_maps() {
+            self.metrics.clone()
+        } else {
+            // Unchanged for sources without zone maps: no metrics.
+            ExecutionPlanMetricsSet::new()
+        }
+    }
+
+    /// For an ordering the batches do not have, scan zones by their min/max
+    /// of the first sort column, so a `TopK` above tightens its threshold
+    /// (and its dynamic filter) early. The sort stays in the plan.
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn DataSource>>> {
+        // Reordering zones would break a declared output ordering.
+        if self.zone_map_cache.is_none()
+            || !self.sort_information.is_empty()
+            || !worth_zone_maps(&self.partitions)
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        let Some(first) = order.first() else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        let Some(col) = first.expr.downcast_ref::<Column>() else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        let table_col = match &self.projection {
+            Some(projection) => match projection.get(col.index()) {
+                Some(&idx) => idx,
+                None => return Ok(SortOrderPushdownResult::Unsupported),
+            },
+            None => col.index(),
+        };
+        let num_rows: usize = self
+            .partitions
+            .iter()
+            .flatten()
+            .map(|batch| batch.num_rows())
+            .sum();
+        // No clustering check: read in order of zone maxima (or minima), at
+        // most `fetch` zones can hold a top value, so a TopK prunes the rest
+        // even on unordered data.
+        if num_rows < MIN_ZONES_FOR_DYNAMIC_FILTERS * ZONE_ROWS {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        let mut source = self.clone();
+        source.zone_order = Some((table_col, first.options));
+        Ok(SortOrderPushdownResult::Inexact {
+            inner: Arc::new(source) as Arc<dyn DataSource>,
+        })
+    }
+
+    /// Keeps the filters for zone map pruning, and reports none of them as
+    /// pushed down: the parent still evaluates them on every row read.
+    fn try_pushdown_filters(
+        &self,
+        filters: Vec<Arc<dyn PhysicalExpr>>,
+        config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn DataSource>>> {
+        let not_pushed = vec![PushedDown::No; filters.len()];
+        // A source with a single zone gains little from pruning, and small
+        // sources (such as VALUES) are the common case.
+        if !config.optimizer.enable_memory_zone_maps
+            || self.zone_map_cache.is_none()
+            || filters.is_empty()
+            || !worth_zone_maps(&self.partitions)
+        {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                not_pushed,
+            ));
+        }
+        let many_zones = self
+            .partitions
+            .iter()
+            .flatten()
+            .map(|batch| batch.num_rows())
+            .sum::<usize>()
+            >= MIN_ZONES_FOR_DYNAMIC_FILTERS * ZONE_ROWS;
+        let new_filters: Vec<_> = filters
+            .into_iter()
+            .filter_map(|filter| self.to_table_schema(filter))
+            .filter(|filter| {
+                many_zones
+                    || !DynamicFilterTracking::classify(filter).contains_dynamic_filter()
+            })
+            .filter(|filter| self.is_topk_filter(filter) || self.may_prune(filter))
+            .collect();
+        if new_filters.is_empty() {
+            return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+                not_pushed,
+            ));
+        }
+        let mut table_filters = Vec::with_capacity(new_filters.len() + 1);
+        table_filters.extend(self.predicate.clone());
+        table_filters.extend(new_filters);
+        let mut source = self.clone();
+        source.predicate = Some(conjunction(table_filters));
+        Ok(
+            FilterPushdownPropagation::with_parent_pushdown_result(not_pushed)
+                .with_updated_node(Arc::new(source) as Arc<dyn DataSource>),
+        )
     }
 
     /// Serialize this `MemorySourceConfig` as a `MemoryScanExecNode` wrapped
@@ -282,6 +493,12 @@ impl DataSource for MemorySourceConfig {
             sort_information,
             show_sizes,
             fetch,
+            // Zone map pruning is an optimization: the filters it uses stay
+            // in the plan above this source, so dropping them is safe.
+            predicate: _,
+            zone_map_cache: _,
+            zone_order: _,
+            metrics: _,
         } = self;
 
         let proto_partitions = source_partitions
@@ -340,7 +557,96 @@ impl MemorySourceConfig {
             sort_information: vec![],
             show_sizes: true,
             fetch: None,
+            predicate: None,
+            zone_map_cache: None,
+            zone_order: None,
+            metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Use zone maps, kept in `cache`, to skip zones that pushed down filters
+    /// rule out and to order zones for a `TopK`. A table that owns the
+    /// batches passes the same cache to every scan, so each zone map is
+    /// built once rather than once per query. Without a cache the source
+    /// does not use zone maps.
+    pub fn with_zone_map_cache(mut self, cache: Arc<ZoneMapCache>) -> Self {
+        self.zone_map_cache = Some(cache);
+        self
+    }
+
+    fn uses_zone_maps(&self) -> bool {
+        self.zone_map_cache.is_some()
+            && (self.predicate.is_some() || self.zone_order.is_some())
+    }
+
+    /// Whether `filter` is a dynamic filter on the column zones are ordered by
+    /// for a TopK, which prunes well whatever the layout of that column.
+    fn is_topk_filter(&self, filter: &Arc<dyn PhysicalExpr>) -> bool {
+        self.zone_order.is_some_and(|(col, _)| {
+            DynamicFilterTracking::classify(filter).contains_dynamic_filter()
+                && collect_columns(filter).iter().any(|c| c.index() == col)
+        })
+    }
+
+    /// Whether zone maps can be expected to skip zones for `filter`, whose
+    /// columns index the table schema: a disjunction needs every branch to be
+    /// prunable, anything else one clustered column.
+    fn may_prune(&self, filter: &Arc<dyn PhysicalExpr>) -> bool {
+        if let Some(binary) = filter.downcast_ref::<BinaryExpr>() {
+            match binary.op() {
+                Operator::Or => {
+                    return self.may_prune(binary.left())
+                        && self.may_prune(binary.right());
+                }
+                Operator::And => {
+                    return self.may_prune(binary.left())
+                        || self.may_prune(binary.right());
+                }
+                _ => {}
+            }
+        }
+        collect_columns(filter)
+            .iter()
+            .any(|c| self.is_clustered(c.index()))
+    }
+
+    /// Whether table column `col` is ordered enough for zone maps to prune.
+    fn is_clustered(&self, col: usize) -> bool {
+        self.zone_map_cache
+            .as_ref()
+            .is_some_and(|cache| column_is_clustered(&self.partitions, col, cache))
+    }
+
+    /// Rewrite `expr`, whose columns index the projected schema, to index
+    /// [`Self::schema`] instead. Returns `None` if a column is not one this
+    /// source outputs; such a filter is simply not used for pruning.
+    fn to_table_schema(
+        &self,
+        expr: Arc<dyn PhysicalExpr>,
+    ) -> Option<Arc<dyn PhysicalExpr>> {
+        let columns = collect_columns(&expr);
+        if columns.iter().any(|c| {
+            self.projected_schema
+                .fields()
+                .get(c.index())
+                .is_none_or(|f| f.name() != c.name())
+        }) {
+            return None;
+        }
+        let Some(projection) = &self.projection else {
+            return Some(expr);
+        };
+        expr.transform(|e| {
+            if let Some(col) = e.downcast_ref::<Column>() {
+                let idx = projection[col.index()];
+                return Ok(Transformed::yes(
+                    Arc::new(Column::new(col.name(), idx)) as Arc<dyn PhysicalExpr>
+                ));
+            }
+            Ok(Transformed::no(e))
+        })
+        .data()
+        .ok()
     }
 
     /// Create a new `DataSourceExec` plan for reading in-memory record batches
@@ -442,6 +748,10 @@ impl MemorySourceConfig {
             sort_information: vec![],
             show_sizes: true,
             fetch: None,
+            predicate: None,
+            zone_map_cache: None,
+            zone_order: None,
+            metrics: ExecutionPlanMetricsSet::new(),
         };
         Ok(DataSourceExec::from_data_source(source))
     }
@@ -752,6 +1062,92 @@ impl MemorySourceConfig {
         source.sort_information = decoded_sort_information;
 
         Ok(source)
+    }
+}
+
+/// Stream over one partition that skips zones its [`ZonePruner`] rules out.
+/// Each zone is emitted as its own batch, so a dynamic filter that narrows
+/// while the scan runs is checked again before every zone.
+struct ZonedMemoryStream {
+    batches: Vec<RecordBatch>,
+    zones: Vec<Zone>,
+    /// Zone indices in scan order, computed on the first poll.
+    order: Option<Vec<usize>>,
+    zone_order: Option<(usize, SortOptions)>,
+    cache: Arc<ZoneMapCache>,
+    /// Position in `order`.
+    next: usize,
+    pruner: Option<ZonePruner>,
+    schema: SchemaRef,
+    projection: Option<Vec<usize>>,
+}
+
+impl ZonedMemoryStream {
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        let order = self.order.get_or_insert_with(|| {
+            self.zone_order
+                .and_then(|(col, options)| {
+                    zone_scan_order(
+                        &self.batches,
+                        self.zones.len(),
+                        col,
+                        options,
+                        &self.cache,
+                    )
+                })
+                .unwrap_or_else(|| (0..self.zones.len()).collect())
+        });
+        while self.next < order.len() {
+            let idx = order[self.next];
+            self.next += 1;
+            if let Some(pruner) = &mut self.pruner
+                && !pruner.should_read(idx, &self.batches, &self.zones)
+            {
+                continue;
+            }
+            let zone = self.zones[idx];
+            let batch = &self.batches[zone.batch];
+            let batch = if zone.offset == 0 && zone.len == batch.num_rows() {
+                batch.clone()
+            } else {
+                batch.slice(zone.offset, zone.len)
+            };
+            let batch = match &self.projection {
+                Some(columns) => batch.project(columns)?,
+                None => batch,
+            };
+            // Same adaptation as `MemoryStream`, for batches with stricter
+            // nested types than the advertised schema.
+            let batch = if batch.schema().as_ref() != self.schema.as_ref()
+                && self.schema.contains(batch.schema().as_ref())
+            {
+                datafusion_common::nested_struct::adapt_batch_to_schema(
+                    batch,
+                    &self.schema,
+                )?
+            } else {
+                batch
+            };
+            return Ok(Some(batch));
+        }
+        Ok(None)
+    }
+}
+
+impl futures::Stream for ZonedMemoryStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(self.next_batch().transpose())
+    }
+}
+
+impl datafusion_physical_plan::RecordBatchStream for ZonedMemoryStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
     }
 }
 

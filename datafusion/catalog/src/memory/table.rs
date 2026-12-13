@@ -25,6 +25,7 @@ use datafusion_common::{
 use datafusion_datasource::memory::{MemSink, MemorySourceConfig};
 use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::source::DataSourceExec;
+use datafusion_datasource::zone_map::ZoneMapCache;
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -70,6 +71,9 @@ pub struct MemTable {
     /// Optional pre-known sort order(s). Must be `SortExpr`s.
     /// inserting data into this table removes the order
     pub sort_order: Arc<Mutex<Vec<Vec<SortExpr>>>>,
+    /// Zone maps of `batches`, reused across scans. Entries are keyed by
+    /// array identity, so writes need no invalidation.
+    zone_map_cache: Arc<ZoneMapCache>,
 }
 
 impl MemTable {
@@ -103,6 +107,7 @@ impl MemTable {
             constraints: Constraints::default(),
             column_defaults: HashMap::new(),
             sort_order: Arc::new(Mutex::new(vec![])),
+            zone_map_cache: Arc::new(ZoneMapCache::new()),
         })
     }
 
@@ -301,6 +306,9 @@ impl MemTable {
 
         let show_sizes = state.config_options().explain.show_sizes;
         source = source.with_show_sizes(show_sizes);
+        if state.config_options().optimizer.enable_memory_zone_maps {
+            source = source.with_zone_map_cache(Arc::clone(&self.zone_map_cache));
+        }
 
         // add sort information if present
         let sort_order = self.sort_order.lock();

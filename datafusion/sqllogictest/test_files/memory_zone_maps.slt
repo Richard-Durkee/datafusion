@@ -1,0 +1,309 @@
+# Zone map pruning for in-memory tables
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+set datafusion.execution.batch_size = 8192;
+
+# 100,000 rows in id order: 13 zones of up to 8192 rows.
+# `n` is NULL for the first 20,000 rows; `r` is not correlated with id.
+statement ok
+CREATE TABLE t AS
+SELECT
+  value AS id,
+  lpad(CAST(value AS VARCHAR), 6, '0') AS s,
+  (value * 7919) % 100000 AS r,
+  CASE WHEN value < 20000 THEN NULL ELSE value END AS n
+FROM generate_series(0, 99999);
+
+query TT
+EXPLAIN SELECT count(*), sum(r) FROM t WHERE id BETWEEN 50000 AND 50100;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*), sum(t.r)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1)), sum(t.r)]]
+03)----Projection: t.r
+04)------Filter: t.id >= Int64(50000) AND t.id <= Int64(50100)
+05)--------TableScan: t projection=[id, r]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(t.r)@1 as sum(t.r)]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1)), sum(t.r)]
+03)----FilterExec: id@0 >= 50000 AND id@0 <= 50100, projection=[r@1]
+04)------DataSourceExec: partitions=1, partition_sizes=[13], zone_map_predicate=id@0 >= 50000 AND id@0 <= 50100
+
+statement ok
+set datafusion.explain.analyze_level = summary;
+
+query TT
+EXPLAIN ANALYZE SELECT count(*), sum(r) FROM t WHERE id BETWEEN 50000 AND 50100;
+----
+<slt:ignore>
+
+# Answers are the same with and without zone maps
+query IIR
+SELECT count(*), sum(r), avg(id) FROM t WHERE id BETWEEN 50000 AND 50100;
+----
+101 5040950 50050
+
+query IIR
+SELECT count(*), sum(r), avg(id) FROM t WHERE id > 99000 OR id < 10;
+----
+1009 50415855 98513.91972249752
+
+# A filter on a column that is not the first one, with a projection
+query TI
+SELECT s, r FROM t WHERE n = 77777;
+----
+077777 16063
+
+query I
+SELECT count(*) FROM t WHERE n IS NULL;
+----
+20000
+
+query I
+SELECT count(*) FROM t WHERE n IS NOT NULL AND n < 20005;
+----
+5
+
+query I
+SELECT count(*) FROM t WHERE s >= '099990';
+----
+10
+
+query I
+SELECT count(*) FROM t WHERE s LIKE '0999%';
+----
+100
+
+# Uncorrelated column: nothing to prune, still correct
+query I
+SELECT count(*) FROM t WHERE r < 100;
+----
+100
+
+# Every zone spans nearly the whole range of `r`, so the scan does not keep
+# filters on it.
+query TT
+EXPLAIN SELECT count(*) FROM t WHERE r < 100;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Filter: t.r < Int64(100)
+05)--------TableScan: t projection=[r]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))]
+03)----FilterExec: r@0 < 100, projection=[]
+04)------DataSourceExec: partitions=1, partition_sizes=[13]
+
+# TopK dynamic filter
+query II
+SELECT id, r FROM t ORDER BY id DESC LIMIT 3;
+----
+99999 92081
+99998 84162
+99997 76243
+
+query II
+SELECT id, n FROM t ORDER BY n ASC NULLS LAST LIMIT 2;
+----
+20000 20000
+20001 20001
+
+# Hash join dynamic filter: the build side holds 3 ids
+statement ok
+CREATE TABLE small(k BIGINT) AS VALUES (60000), (60001), (60002);
+
+query I
+SELECT sum(t.r) FROM t JOIN small ON t.id = small.k;
+----
+143757
+
+# Dynamic filters are kept only by sources with at least 32 zones, as using a
+# hash join's filter makes the join compute it. 400,000 rows: 49 zones.
+statement ok
+CREATE TABLE big AS SELECT value AS id, value % 1000 AS m, (value * 7919) % 400000 AS r
+FROM generate_series(0, 399999);
+
+query II
+SELECT id, m FROM big ORDER BY id DESC LIMIT 3;
+----
+399999 999
+399998 998
+399997 997
+
+query TT
+EXPLAIN ANALYZE SELECT id, m FROM big ORDER BY id DESC LIMIT 3;
+----
+Plan with Metrics
+01)SortExec: TopK(fetch=3), expr=[id@0 DESC], preserve_partitioning=[false], filter=[id@0 IS NULL OR id@0 > 399997], metrics=[output_rows=3, elapsed_compute=<slt:ignore>, output_bytes=48.0 B]
+02)--DataSourceExec: partitions=1, partition_sizes=[49], zone_map_predicate=DynamicFilter [ id@0 IS NULL OR id@0 > 399997 ], zone_scan_order=[id DESC NULLS FIRST], metrics=[zones_pruned_statistics=49 total → 1 matched]
+
+query I
+SELECT sum(big.m) FROM big JOIN small ON big.id = small.k;
+----
+3
+
+query TT
+EXPLAIN ANALYZE SELECT sum(big.m) FROM big JOIN small ON big.id = small.k;
+----
+Plan with Metrics
+01)AggregateExec: mode=Single, gby=[], aggr=[sum(big.m)], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=8.0 B]
+02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, id@0)], projection=[m@2], metrics=[output_rows=3, elapsed_compute=<slt:ignore>, output_bytes=64.0 KB, avg_fanout=100% (3/3), probe_hit_rate=0.04% (3/8.19 K)]
+03)----DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
+04)----DataSourceExec: partitions=1, partition_sizes=[49], zone_map_predicate=DynamicFilter [ id@0 >= 60000 AND id@0 <= 60002 AND id@0 IN (SET) ([60000, 60001, 60002]) ], metrics=[zones_pruned_statistics=49 total → 1 matched]
+
+# `m` repeats every 1000 rows, so every zone spans its whole range. A TopK
+# on it still reorders zones and keeps its filter, as TopK filters need no
+# clustering.
+query TT
+EXPLAIN SELECT id, m FROM big ORDER BY m LIMIT 3;
+----
+logical_plan
+01)Sort: big.m ASC NULLS LAST, fetch=3
+02)--TableScan: big projection=[id, m]
+physical_plan
+01)SortExec: TopK(fetch=3), expr=[m@1 ASC NULLS LAST], preserve_partitioning=[false]
+02)--DataSourceExec: partitions=1, partition_sizes=[49], zone_map_predicate=DynamicFilter [ empty ], zone_scan_order=[m ASC NULLS LAST]
+
+# A join filter on `m` is not used.
+query TT
+EXPLAIN SELECT sum(big.id) FROM big JOIN small ON big.m = small.k;
+----
+logical_plan
+01)Aggregate: groupBy=[[]], aggr=[[sum(big.id)]]
+02)--Projection: big.id
+03)----Inner Join: big.m = small.k
+04)------TableScan: big projection=[id, m]
+05)------TableScan: small projection=[k]
+physical_plan
+01)AggregateExec: mode=Single, gby=[], aggr=[sum(big.id)]
+02)--HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, m@1)], projection=[id@1]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+04)----DataSourceExec: partitions=1, partition_sizes=[49]
+
+query TT
+EXPLAIN SELECT count(*) FROM big WHERE id < 100;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Filter: big.id < Int64(100)
+05)--------TableScan: big projection=[id]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))]
+03)----FilterExec: id@0 < 100, projection=[]
+04)------DataSourceExec: partitions=1, partition_sizes=[49], zone_map_predicate=id@0 < 100
+
+# `r` is a permutation, so every zone spans its whole range. A TopK still
+# prunes: at most 3 zones can hold one of the 3 largest values.
+query TT
+EXPLAIN ANALYZE SELECT r FROM big ORDER BY r DESC LIMIT 3;
+----
+Plan with Metrics
+01)SortExec: TopK(fetch=3), expr=[r@0 DESC], preserve_partitioning=[false], filter=[r@0 IS NULL OR r@0 > 399997], metrics=[output_rows=3, elapsed_compute=<slt:ignore>, output_bytes=24.0 B]
+02)--DataSourceExec: partitions=1, partition_sizes=[49], zone_map_predicate=DynamicFilter [ r@2 IS NULL OR r@2 > 399997 ], zone_scan_order=[r DESC NULLS FIRST], metrics=[zones_pruned_statistics=49 total → 3 matched]
+
+query I
+SELECT r FROM big ORDER BY r DESC LIMIT 3;
+----
+399999
+399998
+399997
+
+# A disjunction prunes only if every branch can: `m` cannot.
+query TT
+EXPLAIN SELECT count(*) FROM big WHERE id < 100 OR m = 5;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Filter: big.id < Int64(100) OR big.m = Int64(5)
+05)--------TableScan: big projection=[id, m]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))]
+03)----FilterExec: id@0 < 100 OR m@1 = 5, projection=[]
+04)------DataSourceExec: partitions=1, partition_sizes=[49]
+
+# Appending three times as many zones that each span the whole range of `id`
+# makes it unclustered.
+statement ok
+INSERT INTO big SELECT (value * 7919) % 400000 AS id, 0 AS m, 0 AS r FROM generate_series(0, 1199999);
+
+query TT
+EXPLAIN SELECT count(*) FROM big WHERE id < 100;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Filter: big.id < Int64(100)
+05)--------TableScan: big projection=[id]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))]
+03)----FilterExec: id@0 < 100, projection=[]
+04)------DataSourceExec: partitions=1, partition_sizes=[196]
+
+query I
+SELECT count(*) FROM big WHERE id < 100;
+----
+400
+
+statement ok
+DROP TABLE big;
+
+# Turning the feature off removes the predicate from the plan
+statement ok
+set datafusion.optimizer.enable_memory_zone_maps = false;
+
+query TT
+EXPLAIN SELECT count(*) FROM t WHERE id BETWEEN 50000 AND 50100;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Filter: t.id >= Int64(50000) AND t.id <= Int64(50100)
+05)--------TableScan: t projection=[id]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))]
+03)----FilterExec: id@0 >= 50000 AND id@0 <= 50100, projection=[]
+04)------DataSourceExec: partitions=1, partition_sizes=[13]
+
+query IIR
+SELECT count(*), sum(r), avg(id) FROM t WHERE id BETWEEN 50000 AND 50100;
+----
+101 5040950 50050
+
+query I
+SELECT sum(t.r) FROM t JOIN small ON t.id = small.k;
+----
+143757
+
+statement ok
+RESET datafusion.optimizer.enable_memory_zone_maps;
+
+statement ok
+DROP TABLE small;
+
+statement ok
+DROP TABLE t;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+statement ok
+RESET datafusion.explain.analyze_level;

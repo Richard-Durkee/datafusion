@@ -6,15 +6,15 @@
 
 use std::sync::Arc;
 
+use crate::PartitionedFile;
 use arrow::datatypes::{FieldRef, SchemaRef};
 use datafusion_common::{Result, internal_datafusion_err, pruning::PrunableStatistics};
-use datafusion_datasource::PartitionedFile;
 use datafusion_physical_expr::DynamicFilterTracking;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_plan::metrics::Count;
 use log::debug;
 
-use crate::build_pruning_predicate;
+use datafusion_pruning::build_pruning_predicate;
 
 /// Prune based on file-level statistics.
 ///
@@ -90,8 +90,10 @@ impl FilePruner {
         if !partitioned_file.has_statistics() && !tracking.contains_dynamic_filter() {
             return None;
         }
-        let file_stats_pruning =
-            PrunableStatistics::new(vec![file_stats.clone()], Arc::clone(file_schema));
+        let file_stats_pruning = PrunableStatistics::new(
+            vec![Arc::clone(file_stats)],
+            Arc::clone(file_schema),
+        );
         Some(Self {
             predicate,
             tracking,

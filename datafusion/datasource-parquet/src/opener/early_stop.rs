@@ -10,8 +10,8 @@ use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
 use datafusion_common::Result;
+use datafusion_datasource::file_pruner::FilePruner;
 use datafusion_physical_plan::metrics::PruningMetrics;
-use datafusion_pruning::FilePruner;
 use futures::{Stream, StreamExt, ready};
 
 /// Wraps an inner RecordBatchStream and a [`FilePruner`]

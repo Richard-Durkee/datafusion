@@ -22,6 +22,7 @@ pub mod file;
 pub mod file_compression_type;
 pub mod file_format;
 pub mod file_groups;
+pub mod file_pruner;
 pub mod file_scan_config;
 pub mod file_sink_config;
 pub mod file_stream;
@@ -43,6 +44,7 @@ pub mod test_util;
 
 pub mod url;
 pub mod write;
+pub mod zone_map;
 pub use self::file::as_file_source;
 pub use self::url::ListingTableUrl;
 use crate::file_groups::FileGroup;
