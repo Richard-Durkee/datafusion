@@ -846,6 +846,86 @@ where trunc(t1.b, -1) >= 10;
 NULL 40
 
 ###
+### Outer join below an inner join (TPC-DS q93 shape)
+###
+
+statement ok
+create table t3(k int, v varchar);
+
+statement ok
+insert into t3 values (100, 'one'), (300, 'three'), (null, 'none');
+
+# The WHERE clause becomes the key of the inner join with t3, which drops
+# every row the LEFT JOIN pads with NULLs on t2.
+query TT
+explain select t1.a, t2.y, t3.v from t1 left join t2 on t1.a = t2.x, t3 where t2.y = t3.k;
+----
+logical_plan
+01)Projection: t1.a, t2.y, t3.v
+02)--Inner Join: t2.y = t3.k
+03)----Projection: t1.a, t2.y
+04)------Inner Join: t1.a = t2.x
+05)--------TableScan: t1 projection=[a]
+06)--------TableScan: t2 projection=[x, y]
+07)----TableScan: t3 projection=[k, v]
+
+query IIT rowsort
+select t1.a, t2.y, t3.v from t1 left join t2 on t1.a = t2.x, t3 where t2.y = t3.k;
+----
+1 100 one
+
+# A key on the preserved side of the LEFT JOIN keeps it.
+query TT
+explain select t1.a, t2.y, t3.v from t1 left join t2 on t1.a = t2.x, t3 where t1.b * 10 = t3.k;
+----
+logical_plan
+01)Projection: t1.a, t2.y, t3.v
+02)--Inner Join: CAST(t1.b AS Int64) * Int64(10) = CAST(t3.k AS Int64)
+03)----Projection: t1.a, t1.b, t2.y
+04)------Left Join: t1.a = t2.x
+05)--------TableScan: t1 projection=[a, b]
+06)--------TableScan: t2 projection=[x, y]
+07)----TableScan: t3 projection=[k, v]
+
+# NULL-padded rows match a NULL key under IS NOT DISTINCT FROM, so the
+# LEFT JOIN stays.
+query TT
+explain select t1.a, t2.y, t3.v from t1 left join t2 on t1.a = t2.x join t3 on t2.y is not distinct from t3.k;
+----
+logical_plan
+01)Projection: t1.a, t2.y, t3.v
+02)--Inner Join: t2.y = t3.k
+03)----Projection: t1.a, t2.y
+04)------Left Join: t1.a = t2.x
+05)--------TableScan: t1 projection=[a]
+06)--------TableScan: t2 projection=[x, y]
+07)----TableScan: t3 projection=[k, v]
+
+query IIT rowsort
+select t1.a, t2.y, t3.v from t1 left join t2 on t1.a = t2.x join t3 on t2.y is not distinct from t3.k;
+----
+1 100 one
+3 NULL none
+NULL NULL none
+
+# The outer t3.k is not the t3.k the LEFT JOIN pads. The row for a = 1 is
+# padded and must survive.
+query IIIT rowsort
+select * from (select t1.a, t3.k as kk from t1 left join t3 on t1.b * 10 = t3.k and t3.v = 'three') join t3 on a * 100 = t3.k;
+----
+1 NULL 100 one
+3 300 300 three
+
+query IIT rowsort
+select * from (select t1.a from t1 left join t3 on t1.b * 10 = t3.k and t3.v = 'three'), t3 where a * 100 = t3.k and t3.v is not null;
+----
+1 100 one
+3 300 three
+
+statement ok
+drop table t3;
+
+###
 ### Cleanup
 ###
 

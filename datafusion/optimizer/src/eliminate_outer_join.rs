@@ -7,12 +7,15 @@
 //! and `FULL` to `LEFT`/`RIGHT`/`INNER`).
 use crate::push_down_filter::replace_cols_by_name;
 use crate::{OptimizerConfig, OptimizerRule};
-use datafusion_common::{Column, DFSchema, Result, qualified_name};
+use datafusion_common::{
+    Column, DFSchema, NullEquality, Result, ScalarValue, qualified_name,
+};
 use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, Projection};
+use datafusion_expr::utils::conjunction;
 use datafusion_expr::{Expr, Filter, Operator};
 
 use crate::optimizer::ApplyOrder;
-use datafusion_common::tree_node::Transformed;
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_expr::expr::{BinaryExpr, Cast, InList, Like, TryCast};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -62,6 +65,20 @@ use std::sync::Arc;
 /// each Projection so it can analyze the predicate against the Join inputs.
 /// The original filter predicate and Projection nodes are preserved when the
 /// plan is rebuilt.
+///
+/// The outer join can also sit below inner joins, and the condition of an
+/// inner join counts as a predicate above its inputs. For example, in TPC-DS
+/// q93 the WHERE clause `sr_reason_sk = r_reason_sk` becomes the key of the
+/// inner join with `reason`, which removes the rows that
+/// `store_sales LEFT JOIN store_returns` pads with NULLs:
+///
+/// ```text
+/// Inner Join: store_returns.sr_reason_sk = reason.r_reason_sk
+///   Left Join: ...
+///     TableScan: store_sales
+///     TableScan: store_returns
+///   TableScan: reason
+/// ```
 #[derive(Default, Debug)]
 pub struct EliminateOuterJoin;
 
@@ -87,46 +104,96 @@ impl OptimizerRule for EliminateOuterJoin {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let LogicalPlan::Filter(filter) = plan else {
-            return Ok(Transformed::no(plan));
-        };
-
-        // Descend through one or more Projection nodes until we find a Join.
-        // For each Projection we encounter, rewrite a working copy of the
-        // predicate by replacing references to projection output columns with
-        // the expressions that define them. Keep the filter's original
-        // predicate intact for eventual use in the rebuilt plan; the rewritten
-        // predicate is used only for the null-rejection analysis.
-        let mut rewritten_predicate = filter.predicate.clone();
-        let mut projections: Vec<Projection> = Vec::new();
-        let mut cur = Arc::clone(&filter.input);
-
-        let new_join = loop {
-            match cur.as_ref() {
-                LogicalPlan::Projection(p) => {
-                    rewritten_predicate =
-                        inline_through_projection(rewritten_predicate, p)?;
-                    let next = Arc::clone(&p.input);
-                    projections.push(p.clone());
-                    cur = next;
-                }
-                LogicalPlan::Join(join) => {
-                    let Some(new_join) = try_simplify_join(join, &rewritten_predicate)
-                    else {
-                        return Ok(Transformed::no(LogicalPlan::Filter(filter)));
-                    };
-                    break new_join;
-                }
-                _ => {
-                    return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+        match plan {
+            LogicalPlan::Filter(filter) => {
+                match simplify_below(&filter.input, &filter.predicate)? {
+                    Some(input) => Filter::try_new(filter.predicate, Arc::new(input))
+                        .map(|f| Transformed::yes(LogicalPlan::Filter(f))),
+                    None => Ok(Transformed::no(LogicalPlan::Filter(filter))),
                 }
             }
-        };
-
-        let rebuilt_inner = rewrap_projections(new_join, projections);
-        Filter::try_new(filter.predicate, Arc::new(rebuilt_inner))
-            .map(|f| Transformed::yes(LogicalPlan::Filter(f)))
+            LogicalPlan::Join(join) if join.join_type == JoinType::Inner => {
+                let Some(predicate) = inner_join_predicate(&join) else {
+                    return Ok(Transformed::no(LogicalPlan::Join(join)));
+                };
+                match simplify_inner_join_inputs(&join, &predicate)? {
+                    Some(new_join) => Ok(Transformed::yes(new_join)),
+                    None => Ok(Transformed::no(LogicalPlan::Join(join))),
+                }
+            }
+            _ => Ok(Transformed::no(plan)),
+        }
     }
+}
+
+/// The condition an inner join applies to every output row, as one predicate:
+/// its equi-join keys (unless NULLs compare equal) and its filter.
+fn inner_join_predicate(join: &Join) -> Option<Expr> {
+    let mut predicates: Vec<Expr> = Vec::new();
+    if join.null_equality == NullEquality::NullEqualsNothing {
+        predicates.extend(join.on.iter().map(|(l, r)| l.clone().eq(r.clone())));
+    }
+    predicates.extend(join.filter.clone());
+    conjunction(predicates)
+}
+
+/// Simplify outer joins below `plan` that `predicate`, evaluated above `plan`,
+/// makes null-rejecting.
+///
+/// Descends through Projection nodes, rewriting `predicate` through each one,
+/// and through inner joins, which neither add nor null-pad rows. Returns the
+/// rebuilt `plan`, or `None` if nothing changed.
+fn simplify_below(
+    plan: &Arc<LogicalPlan>,
+    predicate: &Expr,
+) -> Result<Option<LogicalPlan>> {
+    // Columns from other join inputs can share a qualified name with columns
+    // deeper in `plan`, so they must not be attributed to a side below.
+    let predicate = &mask_foreign_columns(predicate.clone(), plan.schema())?;
+    match plan.as_ref() {
+        LogicalPlan::Projection(p) => {
+            let predicate = inline_through_projection(predicate.clone(), p)?;
+            Ok(simplify_below(&p.input, &predicate)?.map(|input| {
+                let mut p = p.clone();
+                p.input = Arc::new(input);
+                LogicalPlan::Projection(p)
+            }))
+        }
+        LogicalPlan::Join(join) if join.join_type == JoinType::Inner => {
+            simplify_inner_join_inputs(join, predicate)
+        }
+        LogicalPlan::Join(join) => Ok(try_simplify_join(join, predicate)),
+        _ => Ok(None),
+    }
+}
+
+/// Replace the columns of `predicate` that `schema` does not have with NULL,
+/// which the null-rejection analysis treats as an opaque value.
+fn mask_foreign_columns(predicate: Expr, schema: &DFSchema) -> Result<Expr> {
+    predicate
+        .transform(|e| match e {
+            Expr::Column(c) if !schema.has_column(&c) => {
+                Ok(Transformed::yes(Expr::Literal(ScalarValue::Null, None)))
+            }
+            e => Ok(Transformed::no(e)),
+        })
+        .data()
+}
+
+fn simplify_inner_join_inputs(
+    join: &Join,
+    predicate: &Expr,
+) -> Result<Option<LogicalPlan>> {
+    let left = simplify_below(&join.left, predicate)?;
+    let right = simplify_below(&join.right, predicate)?;
+    if left.is_none() && right.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(LogicalPlan::Join(Join {
+        left: left.map_or_else(|| Arc::clone(&join.left), Arc::new),
+        right: right.map_or_else(|| Arc::clone(&join.right), Arc::new),
+        ..join.clone()
+    })))
 }
 
 /// Attempt to simplify an outer join by analyzing `predicate` for
@@ -185,23 +252,6 @@ fn inline_through_projection(predicate: Expr, p: &Projection) -> Result<Expr> {
         );
     }
     replace_cols_by_name(predicate, &map)
-}
-
-/// Re-attach a stack of projections above `new_inner`, restoring the original
-/// plan shape with the new (possibly retyped) join at the bottom. Projection
-/// schemas are reused as-is; only nullability of columns sourced from the
-/// formerly-outer side may have changed, and the existing rule already takes
-/// this looser-schema approach at the join itself.
-fn rewrap_projections(
-    new_inner: LogicalPlan,
-    projections: Vec<Projection>,
-) -> LogicalPlan {
-    let mut current = new_inner;
-    for mut p in projections.into_iter().rev() {
-        p.input = Arc::new(current);
-        current = LogicalPlan::Projection(p);
-    }
-    current
 }
 
 fn unalias(expr: &Expr) -> &Expr {
@@ -1693,6 +1743,202 @@ mod tests {
             Left Join: t1.a = t2.a
               TableScan: t1
               TableScan: t2
+        ")
+    }
+
+    // ----- Outer join below an inner join -----
+
+    fn left_join_t1_t2() -> Result<LogicalPlanBuilder> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+        LogicalPlanBuilder::from(t1).join(
+            t2,
+            JoinType::Left,
+            (vec![Column::from_name("a")], vec![Column::from_name("a")]),
+            None,
+        )
+    }
+
+    #[test]
+    fn eliminate_left_below_inner_join_key() -> Result<()> {
+        let t3 = test_table_scan_with_name("t3")?;
+
+        // The shape of TPC-DS q93: the inner join on t2.b drops every row
+        // the left join pads with NULLs on t2.
+        let plan = left_join_t1_t2()?
+            .join(
+                t3,
+                JoinType::Inner,
+                (vec![Column::from("t2.b")], vec![Column::from("t3.b")]),
+                None,
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Inner Join: t2.b = t3.b
+          Inner Join: t1.a = t2.a
+            TableScan: t1
+            TableScan: t2
+          TableScan: t3
+        ")
+    }
+
+    #[test]
+    fn eliminate_left_below_inner_join_filter() -> Result<()> {
+        let t3 = test_table_scan_with_name("t3")?;
+
+        let plan = left_join_t1_t2()?
+            .join_on(t3, JoinType::Inner, vec![col("t2.c").gt(col("t3.c"))])?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Inner Join:  Filter: t2.c > t3.c
+          Inner Join: t1.a = t2.a
+            TableScan: t1
+            TableScan: t2
+          TableScan: t3
+        ")
+    }
+
+    #[test]
+    fn eliminate_left_below_filter_and_inner_join() -> Result<()> {
+        let t3 = test_table_scan_with_name("t3")?;
+
+        let plan = left_join_t1_t2()?
+            .project(vec![col("t1.a"), col("t2.b").alias("bb")])?
+            .cross_join(t3)?
+            .filter(col("bb").eq(col("t3.b")))?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Filter: bb = t3.b
+          Cross Join:
+            Projection: t1.a, t2.b AS bb
+              Inner Join: t1.a = t2.a
+                TableScan: t1
+                TableScan: t2
+            TableScan: t3
+        ")
+    }
+
+    #[test]
+    fn no_eliminate_left_below_inner_join_on_preserved_side() -> Result<()> {
+        let t3 = test_table_scan_with_name("t3")?;
+
+        let plan = left_join_t1_t2()?
+            .join(
+                t3,
+                JoinType::Inner,
+                (vec![Column::from("t1.b")], vec![Column::from("t3.b")]),
+                None,
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Inner Join: t1.b = t3.b
+          Left Join: t1.a = t2.a
+            TableScan: t1
+            TableScan: t2
+          TableScan: t3
+        ")
+    }
+
+    #[test]
+    fn no_eliminate_left_below_inner_join_with_null_equal_keys() -> Result<()> {
+        let t3 = test_table_scan_with_name("t3")?;
+
+        // With NULLs comparing equal, a NULL-padded t2.b still matches a
+        // NULL t3.b, so the padded rows survive.
+        let plan = left_join_t1_t2()?
+            .join_detailed(
+                t3,
+                JoinType::Inner,
+                (vec![Column::from("t2.b")], vec![Column::from("t3.b")]),
+                None,
+                NullEquality::NullEqualsNull,
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Inner Join: t2.b = t3.b
+          Left Join: t1.a = t2.a
+            TableScan: t1
+            TableScan: t2
+          TableScan: t3
+        ")
+    }
+
+    #[test]
+    fn no_eliminate_left_below_inner_join_with_or_filter() -> Result<()> {
+        let t3 = test_table_scan_with_name("t3")?;
+
+        let plan = left_join_t1_t2()?
+            .join_on(
+                t3,
+                JoinType::Inner,
+                vec![binary_expr(
+                    col("t2.c").gt(col("t3.c")),
+                    Or,
+                    col("t1.c").gt(col("t3.c")),
+                )],
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Inner Join:  Filter: t2.c > t3.c OR t1.c > t3.c
+          Left Join: t1.a = t2.a
+            TableScan: t1
+            TableScan: t2
+          TableScan: t3
+        ")
+    }
+
+    #[test]
+    fn no_eliminate_left_below_left_join() -> Result<()> {
+        let t3 = test_table_scan_with_name("t3")?;
+
+        // A left join keeps its left input's rows whether or not they match,
+        // so its key does not reject the NULLs padded below it.
+        let plan = left_join_t1_t2()?
+            .join(
+                t3,
+                JoinType::Left,
+                (vec![Column::from("t2.b")], vec![Column::from("t3.b")]),
+                None,
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Left Join: t2.b = t3.b
+          Left Join: t1.a = t2.a
+            TableScan: t1
+            TableScan: t2
+          TableScan: t3
+        ")
+    }
+
+    #[test]
+    fn no_eliminate_left_below_inner_join_on_same_named_column() -> Result<()> {
+        // The projection hides t2, so the key's t2.b is the outer scan's
+        // column, not the one the left join pads.
+        let t2 = test_table_scan_with_name("t2")?;
+        let plan = left_join_t1_t2()?
+            .project(vec![col("t1.a"), col("t2.b").alias("bb")])?
+            .join(
+                LogicalPlanBuilder::from(t2).build()?,
+                JoinType::Inner,
+                (vec![Column::from("t1.a")], vec![Column::from("t2.b")]),
+                None,
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Inner Join: t1.a = t2.b
+          Projection: t1.a, t2.b AS bb
+            Left Join: t1.a = t2.a
+              TableScan: t1
+              TableScan: t2
+          TableScan: t2
         ")
     }
 }
