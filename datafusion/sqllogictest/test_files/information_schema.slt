@@ -287,6 +287,7 @@ datafusion.execution.time_zone NULL
 datafusion.execution.use_row_number_estimates_to_optimize_partitioning false
 datafusion.explain.analyze_categories all
 datafusion.explain.analyze_level dev
+datafusion.explain.analyze_partition_spread false
 datafusion.explain.format indent
 datafusion.explain.logical_plan_only false
 datafusion.explain.physical_plan_only false
@@ -460,6 +461,7 @@ datafusion.execution.time_zone NULL The default time zone Some functions, e.g. `
 datafusion.execution.use_row_number_estimates_to_optimize_partitioning false Should DataFusion use row number estimates at the input to decide whether increasing parallelism is beneficial or not. By default, only exact row numbers (not estimates) are used for this decision. Setting this flag to `true` will likely produce better plans. if the source of statistics is accurate. We plan to make this the default in the future.
 datafusion.explain.analyze_categories all Which metric categories to include in "EXPLAIN ANALYZE" output. Comma-separated list of: "rows", "bytes", "timing", "uncategorized". Use "none" to show plan structure only, or "all" (default) to show everything. Metrics without a declared category are treated as "uncategorized".
 datafusion.explain.analyze_level dev Verbosity level for "EXPLAIN ANALYZE". Default is "dev" "summary" shows common metrics for high-level insights. "dev" provides deep operator-level introspection for developers.
+datafusion.explain.analyze_partition_spread false (format=indent only) When set to true, "EXPLAIN ANALYZE" also prints the smallest and largest per-partition value of count and time metrics, e.g. `elapsed_compute=1.20s (min=50.00ms, max=400.00ms)`, to show skew and straggling partitions. Operators that ran in one partition, and metrics that are zero everywhere, are unchanged. Metrics that only one partition records by design, such as the build side of a `CollectLeft` hash join, show `min=0`.
 datafusion.explain.format indent Display format of explain. Default is "indent". When set to "tree", it will print the plan in a tree-rendered format.
 datafusion.explain.logical_plan_only false When set to true, the explain statement will only print logical plans
 datafusion.explain.physical_plan_only false When set to true, the explain statement will only print physical plans

@@ -2005,6 +2005,15 @@ config_namespace! {
         /// Use "none" to show plan structure only, or "all" (default) to show everything.
         /// Metrics without a declared category are treated as "uncategorized".
         pub analyze_categories: ExplainAnalyzeCategories, default = ExplainAnalyzeCategories::All
+
+        /// (format=indent only) When set to true, "EXPLAIN ANALYZE" also prints
+        /// the smallest and largest per-partition value of count and time
+        /// metrics, e.g. `elapsed_compute=1.20s (min=50.00ms, max=400.00ms)`, to
+        /// show skew and straggling partitions. Operators that ran in one
+        /// partition, and metrics that are zero everywhere, are unchanged.
+        /// Metrics that only one partition records by design, such as the build
+        /// side of a `CollectLeft` hash join, show `min=0`.
+        pub analyze_partition_spread: bool, default = false
     }
 }
 

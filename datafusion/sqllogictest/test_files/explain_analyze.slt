@@ -687,6 +687,34 @@ explain analyze format pgjson select 1;
 statement ok
 reset datafusion.explain.show_statistics;
 
+# ---- analyze_partition_spread shows per-partition min / max ----
+
+statement ok
+set datafusion.explain.analyze_categories = 'rows';
+
+statement ok
+set datafusion.explain.analyze_partition_spread = true;
+
+# Operators that ran in several partitions show the min / max per partition,
+# operators that ran in one partition are unchanged.
+query TT
+EXPLAIN ANALYZE SELECT v % 3, count(*) FROM generate_series(1, 1000) AS t(v) GROUP BY 1;
+----
+Plan with Metrics
+01)ProjectionExec: expr=[t.v % Int64(3)@0 as t.v % Int64(3), count(Int64(1))@1 as count(*)], metrics=[output_rows=3 (min=0, max=1), output_batches=3 (min=0, max=1)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[t.v % Int64(3)@0 as t.v % Int64(3)], aggr=[count(Int64(1))], metrics=[output_rows=3 (min=0, max=1), output_batches=3 (min=0, max=1), spill_count=0, spilled_rows=0]
+03)----RepartitionExec: partitioning=Hash([t.v % Int64(3)@0], 4), input_partitions=4, metrics=[output_rows=3 (min=0, max=1), output_batches=3 (min=0, max=1), spill_count=0, spilled_rows=0]
+04)------AggregateExec: mode=Partial, gby=[v@0 % 3 as t.v % Int64(3)], aggr=[count(Int64(1))], metrics=[output_rows=3 (min=0, max=3), output_batches=1 (min=0, max=1), spill_count=0, spilled_rows=0, skipped_aggregation_rows=0, reduction_factor=0.3% (3/1.00 K)]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true, metrics=[output_rows=1.00 K (min=0, max=1.00 K), output_batches=1 (min=0, max=1), spill_count=0, spilled_rows=0]
+06)----------ProjectionExec: expr=[value@0 as v], metrics=[output_rows=1.00 K, output_batches=1]
+07)------------LazyMemoryExec: partitions=1, batch_generators=[generate_series: start=1, end=1000, batch_size=8192], metrics=[output_rows=1.00 K, output_batches=1]
+
+statement ok
+reset datafusion.explain.analyze_partition_spread;
+
+statement ok
+reset datafusion.explain.analyze_categories;
+
 # --- Teardown ---
 
 statement ok

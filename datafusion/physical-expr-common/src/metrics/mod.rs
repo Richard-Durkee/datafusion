@@ -12,9 +12,9 @@ mod expression;
 mod snapshot;
 mod value;
 
-use datafusion_common::HashMap;
 pub use datafusion_common::format::{MetricCategory, MetricType};
 use datafusion_common::human_readable_size;
+use datafusion_common::{HashMap, HashSet};
 use parking_lot::Mutex;
 use snapshot::{Registry, Snapshot};
 use std::{
@@ -83,6 +83,16 @@ pub struct Metric {
     /// **always included** unless the user sets
     /// `analyze_categories = 'none'`.
     metric_category: Option<MetricCategory>,
+
+    /// Smallest and largest per-partition value this metric was summed from.
+    /// Only set by [`MetricsSet::aggregate_by_name_with_partition_spread`].
+    partition_spread: Option<Box<PartitionSpread>>,
+}
+
+#[derive(Debug)]
+struct PartitionSpread {
+    min: MetricValue,
+    max: MetricValue,
 }
 
 impl Display for Metric {
@@ -105,9 +115,23 @@ impl Display for Metric {
 
         // and now the value
         write!(f, "=")?;
+        self.fmt_value(&self.value, f)?;
 
+        if let Some(spread) = &self.partition_spread {
+            write!(f, " (min=")?;
+            self.fmt_spread_value(&spread.min, f)?;
+            write!(f, ", max=")?;
+            self.fmt_spread_value(&spread.max, f)?;
+            write!(f, ")")?;
+        }
+        Ok(())
+    }
+}
+
+impl Metric {
+    fn fmt_value(&self, value: &MetricValue, f: &mut fmt::Formatter) -> fmt::Result {
         if self.metric_category == Some(MetricCategory::Bytes) {
-            match &self.value {
+            match value {
                 MetricValue::Count { count, .. } => {
                     return write!(f, "{}", human_readable_size(count.value()));
                 }
@@ -117,12 +141,23 @@ impl Display for Metric {
                 _ => {}
             }
         }
-
-        write!(f, "{}", self.value)
+        write!(f, "{value}")
     }
-}
 
-impl Metric {
+    /// A partition that recorded no time prints `0ns` here, not `NOT RECORDED`
+    fn fmt_spread_value(
+        &self,
+        value: &MetricValue,
+        f: &mut fmt::Formatter,
+    ) -> fmt::Result {
+        match value {
+            MetricValue::ElapsedCompute(time) | MetricValue::Time { time, .. } => {
+                write!(f, "{time}")
+            }
+            _ => self.fmt_value(value, f),
+        }
+    }
+
     /// Create a new [`Metric`]. Consider using [`MetricBuilder`]
     /// rather than this function directly.
     pub fn new(value: MetricValue, partition: Option<usize>) -> Self {
@@ -132,6 +167,7 @@ impl Metric {
             partition,
             metric_type: MetricType::Dev,
             metric_category: None,
+            partition_spread: None,
         }
     }
 
@@ -148,6 +184,7 @@ impl Metric {
             partition,
             metric_type: MetricType::Dev,
             metric_category: None,
+            partition_spread: None,
         }
     }
 
@@ -348,6 +385,37 @@ impl MetricsSet {
     /// aggregated together. The resulting `MetricsSet` has all
     /// metrics with `Partition=None`
     pub fn aggregate_by_name(&self) -> Self {
+        self.aggregate_by_name_impl(false)
+    }
+
+    /// Like [`Self::aggregate_by_name`], but count and time metrics that
+    /// were reported by two or more partitions also display the smallest
+    /// and largest per-partition value, which makes skew and stragglers
+    /// visible:
+    ///
+    /// ```
+    /// use datafusion_physical_expr_common::metrics::*;
+    ///
+    /// let metrics = ExecutionPlanMetricsSet::new();
+    /// for (partition, rows) in [(0, 10), (1, 0), (2, 90)] {
+    ///     MetricBuilder::new(&metrics)
+    ///         .output_rows(partition)
+    ///         .add(rows);
+    /// }
+    /// let aggregated = metrics
+    ///     .clone_inner()
+    ///     .aggregate_by_name_with_partition_spread();
+    /// assert_eq!(aggregated.to_string(), "output_rows=100 (min=0, max=90)");
+    /// ```
+    ///
+    /// Partitions that did not register the metric are not counted. No
+    /// spread is shown if any value of that name has no partition, or if
+    /// every partition reported zero.
+    pub fn aggregate_by_name_with_partition_spread(&self) -> Self {
+        self.aggregate_by_name_impl(true)
+    }
+
+    fn aggregate_by_name_impl(&self, with_partition_spread: bool) -> Self {
         let mut map = HashMap::new();
 
         // There are all sorts of ways to make this more efficient
@@ -370,11 +438,60 @@ impl MetricsSet {
                 });
         }
 
+        if with_partition_spread {
+            for (name, spread) in self.partition_spreads() {
+                if let Some(accum) = map.get_mut(name) {
+                    accum.partition_spread = Some(Box::new(spread));
+                }
+            }
+        }
+
         let new_metrics = map.into_iter().map(|(_k, v)| Arc::new(v)).collect();
 
         Self {
             metrics: new_metrics,
         }
+    }
+
+    fn partition_spreads(&self) -> HashMap<&str, PartitionSpread> {
+        let mut per_partition: HashMap<&str, HashMap<usize, MetricValue>> =
+            HashMap::new();
+        let mut unpartitioned = HashSet::new();
+        for metric in self.metrics.iter() {
+            if !has_partition_spread(metric.value()) {
+                continue;
+            }
+            let name = metric.value().name();
+            match metric.partition() {
+                Some(partition) => per_partition
+                    .entry(name)
+                    .or_default()
+                    .entry(partition)
+                    .or_insert_with(|| metric.value().new_empty())
+                    .aggregate_exact(metric.value()),
+                None => {
+                    unpartitioned.insert(name);
+                }
+            }
+        }
+
+        per_partition
+            .into_iter()
+            .filter(|(name, partitions)| {
+                partitions.len() > 1 && !unpartitioned.contains(name)
+            })
+            .filter_map(|(name, partitions)| {
+                let min = partitions.values().min_by_key(|v| v.as_usize())?;
+                let max = partitions.values().max_by_key(|v| v.as_usize())?;
+                (max.as_usize() > 0).then(|| {
+                    let spread = PartitionSpread {
+                        min: min.clone(),
+                        max: max.clone(),
+                    };
+                    (name, spread)
+                })
+            })
+            .collect()
     }
 
     /// Sort the order of metrics so the "most useful" show up first
@@ -456,6 +573,24 @@ impl MetricsSet {
             .collect();
         Self { metrics }
     }
+}
+
+/// Whether a per-partition min / max is meaningful for this metric: counts
+/// and durations add up across partitions, while gauges, timestamps, ratios
+/// and custom values do not.
+fn has_partition_spread(value: &MetricValue) -> bool {
+    matches!(
+        value,
+        MetricValue::OutputRows(_)
+            | MetricValue::OutputBatches(_)
+            | MetricValue::OutputBytes(_)
+            | MetricValue::SpillCount(_)
+            | MetricValue::SpilledBytes(_)
+            | MetricValue::SpilledRows(_)
+            | MetricValue::ElapsedCompute(_)
+            | MetricValue::Count { .. }
+            | MetricValue::Time { .. }
+    )
 }
 
 impl Display for MetricsSet {
@@ -1148,6 +1283,83 @@ mod tests {
         assert_eq!(output_rows.len(), 1);
         assert_eq!(output_rows[0].value().as_usize(), 56);
         assert!(output_rows[0].partition.is_none())
+    }
+
+    #[test]
+    fn test_aggregate_by_name_with_partition_spread() {
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        // two values in partition 0 are summed before taking the min / max,
+        // and partition 1 registers elapsed_compute but records no time
+        for (partition, nanos) in [(0, 1_000), (0, 2_000), (2, 9_000)] {
+            MetricBuilder::new(&metrics)
+                .elapsed_compute(partition)
+                .add_duration(Duration::from_nanos(nanos));
+        }
+        MetricBuilder::new(&metrics).elapsed_compute(1);
+        for (partition, rows) in [(0, 2_000), (1, 3_000), (2, 3_000)] {
+            MetricBuilder::new(&metrics)
+                .output_rows(partition)
+                .add(rows);
+        }
+        for partition in 0..2 {
+            MetricBuilder::new(&metrics)
+                .bytes_counter("bytes_scanned", partition)
+                .add(1024 * 1024 * (partition + 1));
+            MetricBuilder::new(&metrics)
+                .gauge("peak_gauge", partition)
+                .add(partition + 1);
+            // all partitions zero: no spread
+            MetricBuilder::new(&metrics).spill_count(partition);
+            MetricBuilder::new(&metrics).subset_time("idle_time", partition);
+        }
+        // reported by a single partition: no spread
+        MetricBuilder::new(&metrics)
+            .counter("one_partition", 0)
+            .add(5);
+        // mixed with an unpartitioned value: no spread
+        MetricBuilder::new(&metrics).counter("mixed", 0).add(1);
+        MetricBuilder::new(&metrics).counter("mixed", 1).add(2);
+        MetricBuilder::new(&metrics).global_counter("mixed").add(3);
+
+        let display = |set: MetricsSet| {
+            let mut rendered = set.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+            rendered.sort();
+            rendered
+        };
+
+        assert_eq!(
+            display(
+                metrics
+                    .clone_inner()
+                    .aggregate_by_name_with_partition_spread()
+            ),
+            vec![
+                "bytes_scanned=3.0 MB (min=1024.0 KB, max=2.0 MB)",
+                "elapsed_compute=12.00µs (min=0ns, max=9.00µs)",
+                "idle_time=2ns",
+                "mixed=6",
+                "one_partition=5",
+                "output_rows=8.00 K (min=2.00 K, max=3.00 K)",
+                "peak_gauge=3",
+                "spill_count=0",
+            ]
+        );
+
+        // the plain aggregation is unchanged
+        assert_eq!(
+            display(metrics.clone_inner().aggregate_by_name()),
+            vec![
+                "bytes_scanned=3.0 MB",
+                "elapsed_compute=12.00µs",
+                "idle_time=2ns",
+                "mixed=6",
+                "one_partition=5",
+                "output_rows=8.00 K",
+                "peak_gauge=3",
+                "spill_count=0",
+            ]
+        );
     }
 
     #[test]

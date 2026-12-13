@@ -127,6 +127,8 @@ pub struct DisplayableExecutionPlan<'a> {
     /// Optional filter by metric names. Only metric names in this list
     /// will be rendered.
     metric_names: Option<Vec<String>>,
+    /// See [`Self::set_show_partition_spread`]
+    show_partition_spread: bool,
     // (TreeRender) Maximum total width of the rendered tree
     tree_maximum_render_width: usize,
     /// Optional summary totals (currently only used by `pgjson`) — the total
@@ -181,6 +183,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: Self::default_metric_types(),
             metric_categories: None,
             metric_names: None,
+            show_partition_spread: false,
             tree_maximum_render_width: 240,
             summary: None,
         }
@@ -251,6 +254,17 @@ impl<'a> DisplayableExecutionPlan<'a> {
         self
     }
 
+    /// Enable display of the per-partition min / max of aggregated metrics
+    ///
+    /// If true, [`Self::indent`] and [`Self::one_line`] show count and time
+    /// metrics as e.g. `output_rows=100 (min=0, max=90)` when two or more
+    /// partitions reported them. See
+    /// [`MetricsSet::aggregate_by_name_with_partition_spread`].
+    pub fn set_show_partition_spread(mut self, show_partition_spread: bool) -> Self {
+        self.show_partition_spread = show_partition_spread;
+        self
+    }
+
     /// Set the maximum render width for the tree format
     pub fn set_tree_maximum_render_width(mut self, width: usize) -> Self {
         self.tree_maximum_render_width = width;
@@ -299,6 +313,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: Vec<MetricType>,
             metric_categories: Option<Vec<MetricCategory>>,
             metric_names: Option<Vec<String>>,
+            show_partition_spread: bool,
         }
         impl fmt::Display for Wrapper<'_> {
             fn fmt(&self, f: &mut Formatter) -> fmt::Result {
@@ -314,6 +329,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
                     metric_types: &self.metric_types,
                     metric_categories: self.metric_categories.as_deref(),
                     metric_names: self.metric_names.as_deref(),
+                    show_partition_spread: self.show_partition_spread,
                 };
                 accept(self.plan, &mut visitor)
             }
@@ -329,6 +345,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: self.metric_types.clone(),
             metric_categories: self.metric_categories.clone(),
             metric_names: self.metric_names.clone(),
+            show_partition_spread: self.show_partition_spread,
         }
     }
 
@@ -497,6 +514,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: Vec<MetricType>,
             metric_categories: Option<Vec<MetricCategory>>,
             metric_names: Option<Vec<String>>,
+            show_partition_spread: bool,
         }
 
         impl fmt::Display for Wrapper<'_> {
@@ -513,6 +531,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
                     metric_types: &self.metric_types,
                     metric_categories: self.metric_categories.as_deref(),
                     metric_names: self.metric_names.as_deref(),
+                    show_partition_spread: self.show_partition_spread,
                 };
                 visitor.pre_visit(self.plan)?;
                 Ok(())
@@ -528,6 +547,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: self.metric_types.clone(),
             metric_categories: self.metric_categories.clone(),
             metric_names: self.metric_names.clone(),
+            show_partition_spread: self.show_partition_spread,
         }
     }
 }
@@ -600,6 +620,8 @@ struct IndentVisitor<'a, 'b> {
     metric_categories: Option<&'a [MetricCategory]>,
     /// Optional filter by metric name.
     metric_names: Option<&'a [String]>,
+    /// If aggregated metrics should show their per-partition min / max
+    show_partition_spread: bool,
 }
 
 impl ExecutionPlanVisitor for IndentVisitor<'_, '_> {
@@ -611,9 +633,12 @@ impl ExecutionPlanVisitor for IndentVisitor<'_, '_> {
             ShowMetrics::None => {}
             ShowMetrics::Aggregated => {
                 if let Some(metrics) = plan.metrics() {
-                    let metrics = metrics
-                        .filter_by_metric_types(self.metric_types)
-                        .aggregate_by_name();
+                    let metrics = metrics.filter_by_metric_types(self.metric_types);
+                    let metrics = if self.show_partition_spread {
+                        metrics.aggregate_by_name_with_partition_spread()
+                    } else {
+                        metrics.aggregate_by_name()
+                    };
                     let mut metrics = omit_idle_bloom_filter_pruning_metric(&metrics)
                         .sorted_for_display()
                         .timestamps_removed();

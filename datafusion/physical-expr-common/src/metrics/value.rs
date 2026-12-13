@@ -922,6 +922,21 @@ impl MetricValue {
         }
     }
 
+    /// Like [`Self::aggregate`], but adds times without rounding each one
+    /// up to one nanosecond, so a sum of unrecorded times stays zero.
+    pub(super) fn aggregate_exact(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::ElapsedCompute(time), Self::ElapsedCompute(other_time))
+            | (
+                Self::Time { time, .. },
+                Self::Time {
+                    time: other_time, ..
+                },
+            ) => time.add_duration_exact(Duration::from_nanos(other_time.value() as u64)),
+            (this, other) => this.aggregate(other),
+        }
+    }
+
     /// Aggregates the value of other to `self`. panic's if the types
     /// are mismatched or aggregating does not make sense for this
     /// value
