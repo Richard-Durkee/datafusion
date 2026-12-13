@@ -117,6 +117,11 @@ Available commands inside DataFusion CLI are:
 When enabled, prints detailed information about object store (I/O) operations
 performed during query execution to STDOUT.
 
+The `duration` of a `Get` lasts until the query has read the last part of the
+response body it needed, so it can include time spent processing the body as it
+arrives. Local files are read directly by the caller, so their `duration` only
+covers opening the file.
+
 ```sql
 > \object_store_profiling trace
 ObjectStore Profile mode set to Trace

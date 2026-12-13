@@ -27,9 +27,9 @@ use datafusion::{
 use futures::stream::{BoxStream, Stream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, Result, path::Path,
+    CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult, Result, path::Path,
 };
 use parking_lot::{Mutex, RwLock};
 use url::Url;
@@ -74,6 +74,43 @@ where
         if !self.duration_recorded && poll_result.is_ready() {
             self.duration_recorded = true;
             let nanos = start.elapsed().as_nanos() as u64;
+            self.request_duration.store(nanos, Ordering::Release);
+        }
+
+        poll_result
+    }
+}
+
+/// Extends a GET's recorded duration until its body has been read, instead of
+/// stopping when the response headers arrive.
+///
+/// The stream is read at the pace of its consumer, so the duration can include
+/// time the consumer spent between polls. If the body is dropped early, the
+/// duration covers the time until the last chunk was yielded.
+struct GetBodyStream<S> {
+    inner: S,
+    start: Instant,
+    request_duration: Arc<AtomicU64>,
+    done: bool,
+}
+
+impl<S, T> Stream for GetBodyStream<S>
+where
+    S: Stream<Item = Result<T>> + Unpin,
+{
+    type Item = Result<T>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let poll_result = self.inner.poll_next_unpin(cx);
+
+        if !self.done
+            && let std::task::Poll::Ready(item) = &poll_result
+        {
+            self.done = item.is_none();
+            let nanos = self.start.elapsed().as_nanos() as u64;
             self.request_duration.store(nanos, Ordering::Release);
         }
 
@@ -221,8 +258,26 @@ impl InstrumentedObjectStore {
 
         let head = options.head;
         let start = Instant::now();
-        let ret = self.inner.get_opts(location, options).await?;
+        let mut ret = self.inner.get_opts(location, options).await?;
         let elapsed = start.elapsed();
+        let duration_nanos = Arc::new(AtomicU64::new(elapsed.as_nanos() as u64));
+
+        // A streamed body is read after `get_opts` returns, so extend the duration
+        // as the body arrives. A `File` payload is read by the caller, so its
+        // duration only covers opening the file.
+        if !head {
+            ret.payload = match ret.payload {
+                GetResultPayload::Stream(s) => {
+                    GetResultPayload::Stream(Box::pin(GetBodyStream {
+                        inner: s,
+                        start,
+                        request_duration: Arc::clone(&duration_nanos),
+                        done: false,
+                    }))
+                }
+                other => other,
+            };
+        }
 
         let (op, size) = if head {
             (Operation::Head, None)
@@ -237,7 +292,7 @@ impl InstrumentedObjectStore {
             op,
             path: location.clone(),
             timestamp,
-            duration_nanos: Arc::new(AtomicU64::new(elapsed.as_nanos() as u64)),
+            duration_nanos,
             size,
             range,
             extra_display: None,
@@ -926,6 +981,117 @@ mod tests {
         assert_eq!(request.size, Some(9));
         assert_eq!(request.range, None);
         assert!(request.extra_display.is_none());
+    }
+
+    /// An [`ObjectStore`] that returns the response right away but delays the
+    /// first chunk of each GET body, like a slow transfer from a remote store.
+    #[derive(Debug)]
+    struct SlowBodyStore {
+        inner: object_store::memory::InMemory,
+        body_delay: Duration,
+    }
+
+    impl fmt::Display for SlowBodyStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "SlowBodyStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for SlowBodyStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> Result<GetResult> {
+            let mut ret = self.inner.get_opts(location, options).await?;
+            let GetResultPayload::Stream(body) = ret.payload else {
+                unreachable!("InMemory returns a stream payload")
+            };
+            let delay = self.body_delay;
+            ret.payload = GetResultPayload::Stream(
+                futures::stream::once(tokio::time::sleep(delay))
+                    .flat_map(move |_| futures::stream::empty())
+                    .chain(body)
+                    .boxed(),
+            );
+            Ok(ret)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn instrumented_store_get_duration_includes_body() {
+        let body_delay = Duration::from_millis(50);
+        let store = Arc::new(SlowBodyStore {
+            inner: object_store::memory::InMemory::new(),
+            body_delay,
+        });
+        let mode = AtomicU8::new(InstrumentedObjectStoreMode::Trace as u8);
+        let instrumented = InstrumentedObjectStore::new(store, mode);
+        let path = Path::from("test/data");
+        instrumented
+            .put(&path, PutPayload::from_static(b"test_data"))
+            .await
+            .unwrap();
+        let _ = instrumented.take_requests();
+
+        let bytes = instrumented
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"test_data");
+
+        let request = instrumented.take_requests().pop().unwrap();
+        assert_eq!(request.op, Operation::Get);
+        let duration = request.duration().expect("duration should be set");
+        assert!(
+            duration >= body_delay,
+            "duration {duration:?} should include the {body_delay:?} spent reading the body"
+        );
     }
 
     #[tokio::test]
