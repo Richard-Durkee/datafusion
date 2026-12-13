@@ -302,6 +302,7 @@ mod tests {
             target_width: crate::print_options::TargetWidth::Auto,
             color: true,
             instrumented_registry: Arc::new(InstrumentedObjectStoreRegistry::new()),
+            worker_stats: false,
         };
 
         let mut cmd: Command = "object_store_profiling"

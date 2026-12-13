@@ -152,6 +152,12 @@ struct Args {
         default_value_t = InstrumentedObjectStoreMode::Disabled
     )]
     object_store_profiling: InstrumentedObjectStoreMode,
+
+    #[clap(
+        long,
+        help = "Print how busy the tokio worker threads and the main thread were during each statement, as a share of the time they could have been busy"
+    )]
+    worker_stats: bool,
 }
 
 impl Args {
@@ -289,6 +295,7 @@ async fn main_inner() -> Result<()> {
         target_width: args.target_width,
         color: args.color,
         instrumented_registry: Arc::clone(&instrumented_registry),
+        worker_stats: args.worker_stats,
     };
 
     let repl_mode = args.repl_mode();

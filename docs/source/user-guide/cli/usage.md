@@ -46,6 +46,8 @@ Options:
       --object-store-profiling <OBJECT_STORE_PROFILING>
           Specify the default object_store_profiling mode, defaults to 'disabled'.
           [possible values: disabled, summary, trace] [default: Disabled]
+      --worker-stats
+          Print how busy the tokio worker threads and the main thread were during each statement, as a share of the time they could have been busy
   -h, --help
           Print help
   -V, --version
@@ -61,6 +63,42 @@ A character wider than the target is kept intact. TREE plans use 29-column boxes
 so a single node can exceed a narrower target.
 
 With `auto`, redirected output is unlimited. CSV, TSV, and JSON output is unchanged.
+
+## Worker stats
+
+`--worker-stats` adds how busy the tokio worker threads and the main thread were
+to the timing line of each statement:
+
+```sql
+> SELECT count(*) FROM generate_series(1, 20000000);
++----------+
+| count(*) |
++----------+
+| 20000000 |
++----------+
+1 row(s) fetched.
+Elapsed 0.389 seconds. Workers busy 9% of 12. Main thread busy 0%.
+```
+
+Here `generate_series` produces its rows in a single partition, so about one of
+the 12 workers was busy.
+The workers' share is the time they spent running tasks during the statement,
+divided by the elapsed time times the number of workers. A low share means the
+query left CPU cores idle, for example while one partition finished after the
+others or while a single file was decoded on one thread. Planning is part of the
+elapsed time but is not counted as busy.
+
+The CLI polls the query's output on its main thread, which is not a worker, so
+that thread's busy share is shown separately. It is high when the plan runs on
+that thread, for example with `target_partitions = 1`. Other threads, such as
+the blocking pool used to read local files, are not counted.
+
+Tokio publishes a worker's busy time when the worker goes idle or every few
+dozen tasks. Time not yet published when a statement ends is counted in the next
+statement if that one starts right away, and lost otherwise (for example in the
+REPL), so short statements can show a lower share than they had, and a short
+statement right after a long one can show a share above 100%. Like the timing
+line, the shares are not printed with `--quiet`.
 
 ## Commands
 

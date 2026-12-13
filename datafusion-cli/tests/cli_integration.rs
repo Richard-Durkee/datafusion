@@ -658,6 +658,26 @@ fn test_cli_with_unbounded_memory_pool() {
     assert_cmd_snapshot!(cmd);
 }
 
+#[rstest]
+#[case::table("table", "table")]
+#[case::csv("csv", "csv")]
+#[test]
+fn test_cli_worker_stats(#[case] snapshot_name: &str, #[case] format: &str) {
+    let mut settings = make_settings();
+    settings.set_snapshot_suffix(snapshot_name);
+    settings.add_filter(
+        r"Workers busy \d+% of \d+\. Main thread busy \d+%\.",
+        "[WORKERS_BUSY]",
+    );
+    let _bound = settings.bind_to_scope();
+
+    let mut cmd = cli();
+    let sql = "SELECT count(*) FROM generate_series(1, 100000);";
+    cmd.args(["--worker-stats", "--format", format, "--command", sql]);
+
+    assert_cmd_snapshot!(cmd);
+}
+
 #[test]
 fn test_cli_wide_result_set_no_crash() {
     let mut settings = make_settings();

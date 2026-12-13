@@ -80,6 +80,7 @@ pub async fn main() {
         color: true,
         target_width: datafusion_cli::print_options::TargetWidth::Auto,
         instrumented_registry: Arc::new(InstrumentedObjectStoreRegistry::new()),
+        worker_stats: false,
     };
 
     exec_from_repl(&my_ctx, &mut print_options).await.unwrap();

@@ -7,6 +7,7 @@
 use crate::cli_context::CliSessionContext;
 use crate::helper::split_from_semicolon;
 use crate::print_format::{PrintFormat, TableOptions};
+use crate::worker_stats::WorkerBusy;
 use crate::{
     command::{Command, OutputFormat},
     helper::CliHelper,
@@ -247,6 +248,7 @@ impl StatementExecutor {
         print_options: &PrintOptions,
     ) -> Result<()> {
         let now = Instant::now();
+        let worker_busy = print_options.worker_stats.then(WorkerBusy::start).flatten();
         let (df, adjusted) = self
             .create_and_execute_logical_plan(ctx, print_options)
             .await?;
@@ -292,12 +294,17 @@ impl StatementExecutor {
             // As the input stream comes, we can generate results.
             // However, memory safety is not guaranteed.
             let stream = execute_stream(physical_plan, task_ctx.clone())?;
+            let stream = match &worker_busy {
+                Some(busy) => busy.wrap_stream(stream),
+                None => stream,
+            };
             print_options
                 .print_stream_with_width(
                     stream,
                     now,
                     &options.format,
                     table_options.width,
+                    worker_busy.as_ref(),
                 )
                 .await?;
         } else {
@@ -305,6 +312,9 @@ impl StatementExecutor {
             // selected output format applies the maxrows option.
             let schema = physical_plan.schema();
             let mut stream = execute_stream(physical_plan, task_ctx.clone())?;
+            if let Some(busy) = &worker_busy {
+                stream = busy.wrap_stream(stream);
+            }
             let mut results = vec![];
             let mut row_count = 0_usize;
             let max_rows = match (print_options.format, print_options.maxrows) {
@@ -330,6 +340,7 @@ impl StatementExecutor {
                 row_count,
                 &options.format,
                 table_options,
+                worker_busy.as_ref(),
             )?;
             reservation.free();
         }

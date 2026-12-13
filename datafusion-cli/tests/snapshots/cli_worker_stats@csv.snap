@@ -1,0 +1,22 @@
+---
+source: datafusion-cli/tests/cli_integration.rs
+info:
+  program: datafusion-cli
+  args:
+    - "--worker-stats"
+    - "--format"
+    - csv
+    - "--command"
+    - "SELECT count(*) FROM generate_series(1, 100000);"
+---
+success: true
+exit_code: 0
+----- stdout -----
+[CLI_VERSION]
+count(*)
+100000
+1 row(s) fetched. 
+[ELAPSED] [WORKERS_BUSY]
+
+
+----- stderr -----

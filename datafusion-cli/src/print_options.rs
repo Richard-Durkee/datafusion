@@ -13,6 +13,7 @@ use crate::object_storage::instrumented::{
     InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry, RequestSummaries,
 };
 use crate::print_format::{PrintFormat, TableOptions};
+use crate::worker_stats::WorkerBusy;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -134,6 +135,9 @@ pub struct PrintOptions {
     pub target_width: TargetWidth,
     pub color: bool,
     pub instrumented_registry: Arc<InstrumentedObjectStoreRegistry>,
+    /// Print how busy the tokio worker threads and the main thread were during
+    /// each statement.
+    pub worker_stats: bool,
 }
 
 // Returns the query execution details formatted
@@ -141,7 +145,9 @@ fn get_execution_details_formatted(
     row_count: usize,
     maxrows: MaxRows,
     query_start_time: Instant,
+    worker_busy: Option<&WorkerBusy>,
 ) -> String {
+    let elapsed = query_start_time.elapsed();
     let nrows_shown_msg = match maxrows {
         MaxRows::Limited(nrows) if nrows < row_count => {
             format!("(First {nrows} displayed. Use --maxrows to adjust)")
@@ -149,11 +155,16 @@ fn get_execution_details_formatted(
         _ => String::new(),
     };
 
+    let worker_busy_msg = worker_busy
+        .map(|busy| format!(" {}", busy.format(elapsed)))
+        .unwrap_or_default();
+
     format!(
-        "{} row(s) fetched. {}\nElapsed {:.3} seconds.\n",
+        "{} row(s) fetched. {}\nElapsed {:.3} seconds.{}\n",
         row_count,
         nrows_shown_msg,
-        query_start_time.elapsed().as_secs_f64()
+        elapsed.as_secs_f64(),
+        worker_busy_msg
     )
 }
 
@@ -178,9 +189,11 @@ impl PrintOptions {
                 width: self.target_width.resolve(),
                 explain_format: None,
             },
+            None,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn print_batches_with_options(
         &self,
         schema: SchemaRef,
@@ -189,6 +202,7 @@ impl PrintOptions {
         row_count: usize,
         format_options: &FormatOptions,
         table_options: TableOptions,
+        worker_busy: Option<&WorkerBusy>,
     ) -> Result<()> {
         let stdout = io::stdout();
         let mut writer = stdout.lock();
@@ -210,7 +224,12 @@ impl PrintOptions {
 
         self.write_output(
             &mut writer,
-            &get_execution_details_formatted(row_count, maxrows, query_start_time),
+            &get_execution_details_formatted(
+                row_count,
+                maxrows,
+                query_start_time,
+                worker_busy,
+            ),
             width,
         )
     }
@@ -227,6 +246,7 @@ impl PrintOptions {
             query_start_time,
             format_options,
             self.target_width.resolve(),
+            None,
         )
         .await
     }
@@ -237,6 +257,7 @@ impl PrintOptions {
         query_start_time: Instant,
         format_options: &FormatOptions,
         width: Option<u16>,
+        worker_busy: Option<&WorkerBusy>,
     ) -> Result<()> {
         if self.format == PrintFormat::Table {
             return Err(DataFusionError::External(
@@ -268,6 +289,7 @@ impl PrintOptions {
             row_count,
             MaxRows::Unlimited,
             query_start_time,
+            worker_busy,
         );
 
         self.write_output(&mut writer, &formatted_exec_details, width)
@@ -338,6 +360,7 @@ mod tests {
             target_width: TargetWidth::Auto,
             color: true,
             instrumented_registry: Arc::clone(&instrumented_registry),
+            worker_stats: false,
         };
 
         let mut print_output: Vec<u8> = Vec::new();
