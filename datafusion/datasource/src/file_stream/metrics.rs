@@ -91,6 +91,33 @@ pub struct FileStreamMetrics {
     /// We increment this value for any processing of a file, even if that processing is
     /// discarding it because we hit a `LIMIT` (in this case `files_opened` and `files_processed` are both incremented at the same time).
     pub files_processed: Count,
+    /// Count of files this partition took from the shared work queue beyond
+    /// the size of its own planned file group.
+    ///
+    /// When `datafusion.execution.enable_file_stream_work_stealing` is
+    /// enabled, and the scan neither preserves file order nor declares an
+    /// output partitioning, sibling partitions pull unopened files from one
+    /// shared queue. A partition that gets through its share early keeps
+    /// taking files from the queue, and each file past its share counts here.
+    /// Files count when they are taken, even if they are then pruned or fail
+    /// to open. The sum over all partitions is how many extra files
+    /// partitions took beyond their own share, so it is 0 when every partition
+    /// took exactly as many files as it was planned.
+    ///
+    /// This is always 0 when work stealing is disabled or not possible. It is
+    /// usually 0 when every file group holds a single file (for example one
+    /// large file split into byte ranges), since each partition then takes
+    /// its one range right away and nothing is left once it is done.
+    ///
+    /// It counts files, not bytes. File groups are balanced by size, so they
+    /// can hold different numbers of files, and a partition can take more
+    /// files than planned without taking more bytes. A nonzero value means a
+    /// partition took more files than planned, not necessarily that work was
+    /// rebalanced.
+    ///
+    /// The value depends on scheduling and can differ between runs, so it is
+    /// uncategorized rather than counted with the `rows` metrics.
+    pub files_stolen: Count,
 }
 
 impl FileStreamMetrics {
@@ -132,6 +159,8 @@ impl FileStreamMetrics {
             .with_category(MetricCategory::Rows)
             .counter("files_processed", partition);
 
+        let files_stolen = MetricBuilder::new(metrics).counter("files_stolen", partition);
+
         Self {
             time_opening,
             time_scanning_until_data,
@@ -141,6 +170,7 @@ impl FileStreamMetrics {
             file_scan_errors,
             files_opened,
             files_processed,
+            files_stolen,
         }
     }
 }

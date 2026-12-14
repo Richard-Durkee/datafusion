@@ -107,7 +107,10 @@ impl<'a> FileStreamBuilder<'a> {
             );
         };
         let work_source = match shared_work_source {
-            Some(shared) => WorkSource::Shared(shared),
+            Some(source) => WorkSource::Shared {
+                source,
+                remaining_share: file_group.len(),
+            },
             None => WorkSource::Local(file_group.into_inner().into()),
         };
 

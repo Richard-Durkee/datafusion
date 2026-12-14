@@ -253,7 +253,8 @@ impl ScanState {
         }
 
         // No outstanding work remains, so begin planning the next unopened file.
-        let Some(part_file) = self.work_source.pop_front() else {
+        let Some(part_file) = self.work_source.pop_front(&self.metrics.files_stolen)
+        else {
             return ScanAndReturn::Done(None);
         };
 

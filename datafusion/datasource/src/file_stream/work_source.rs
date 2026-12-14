@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::PartitionedFile;
 use crate::file_groups::FileGroup;
 use crate::file_scan_config::FileScanConfig;
+use datafusion_physical_plan::metrics::Count;
 use parking_lot::Mutex;
 
 /// Source of work for `ScanState`.
@@ -20,15 +21,35 @@ pub(super) enum WorkSource {
     /// Files this stream will plan locally without sharing them.
     Local(VecDeque<PartitionedFile>),
     /// Files shared with sibling streams.
-    Shared(SharedWorkSource),
+    Shared {
+        /// The queue shared by all sibling streams.
+        source: SharedWorkSource,
+        /// How many more files this stream can take from `source` before it
+        /// has taken more than the size of its own planned file group.
+        remaining_share: usize,
+    },
 }
 
 impl WorkSource {
     /// Pop the next file to plan from this work source.
-    pub(super) fn pop_front(&mut self) -> Option<PartitionedFile> {
+    ///
+    /// When the file comes from a shared queue after this stream has already
+    /// taken as many files as its own planned file group held,
+    /// `files_stolen` is incremented.
+    pub(super) fn pop_front(&mut self, files_stolen: &Count) -> Option<PartitionedFile> {
         match self {
             Self::Local(files) => files.pop_front(),
-            Self::Shared(shared) => shared.pop_front(),
+            Self::Shared {
+                source,
+                remaining_share,
+            } => {
+                let file = source.pop_front()?;
+                match remaining_share.checked_sub(1) {
+                    Some(remaining) => *remaining_share = remaining,
+                    None => files_stolen.add(1),
+                }
+                Some(file)
+            }
         }
     }
 
@@ -37,7 +58,7 @@ impl WorkSource {
     pub(super) fn skipped_on_limit(&self) -> usize {
         match self {
             Self::Local(files) => files.len(),
-            Self::Shared(_) => 0,
+            Self::Shared { .. } => 0,
         }
     }
 }

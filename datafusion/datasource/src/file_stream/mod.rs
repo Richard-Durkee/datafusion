@@ -1296,6 +1296,77 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that `files_stolen` counts the files a partition takes from
+    /// the shared queue beyond the size of its own planned file group.
+    #[tokio::test]
+    async fn morsel_files_stolen_metric() -> Result<()> {
+        // Partition 0 plans three files and partition 1 plans one.
+        let test = two_partition_morsel_test();
+        let config = test.test_config();
+        let shared_work_source = config
+            .create_sibling_state(&ConfigOptions::default())
+            .and_then(|state| state.as_ref().downcast_ref::<SharedWorkSource>().cloned())
+            .expect("shared work source");
+        let metrics_0 = ExecutionPlanMetricsSet::new();
+        let metrics_1 = ExecutionPlanMetricsSet::new();
+
+        let stream_0 = FileStreamBuilder::new(&config)
+            .with_partition(0)
+            .with_shared_work_source(Some(shared_work_source.clone()))
+            .with_morselizer(Box::new(test.morselizer.clone()))
+            .with_metrics(&metrics_0)
+            .build()?;
+        let stream_1 = FileStreamBuilder::new(&config)
+            .with_partition(1)
+            .with_shared_work_source(Some(shared_work_source))
+            .with_morselizer(Box::new(test.morselizer))
+            .with_metrics(&metrics_1)
+            .build()?;
+
+        // Partition 1 runs first and drains all four files. Its own share is
+        // one file, so the other three are counted as stolen.
+        drain_stream_output(stream_1).await?;
+        drain_stream_output(stream_0).await?;
+
+        assert_eq!(metric_count(&metrics_1, "files_opened"), 4);
+        assert_eq!(metric_count(&metrics_1, "files_stolen"), 3);
+        assert_eq!(metric_count(&metrics_0, "files_opened"), 0);
+        assert_eq!(metric_count(&metrics_0, "files_stolen"), 0);
+
+        Ok(())
+    }
+
+    /// Verifies that `files_stolen` stays 0 when work stealing is disabled, so
+    /// each partition reads only its own file group.
+    #[tokio::test]
+    async fn morsel_files_stolen_metric_without_shared_queue() -> Result<()> {
+        let test = two_partition_morsel_test();
+        let config = test.test_config();
+        let mut options = ConfigOptions::default();
+        options.execution.enable_file_stream_work_stealing = false;
+        let shared_work_source = config
+            .create_sibling_state(&options)
+            .and_then(|state| state.as_ref().downcast_ref::<SharedWorkSource>().cloned());
+        assert!(shared_work_source.is_none());
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        // Partition 1 runs first but can only read its own file.
+        for partition in [1, 0] {
+            let stream = FileStreamBuilder::new(&config)
+                .with_partition(partition)
+                .with_shared_work_source(shared_work_source.clone())
+                .with_morselizer(Box::new(test.morselizer.clone()))
+                .with_metrics(&metrics)
+                .build()?;
+            drain_stream_output(stream).await?;
+        }
+
+        assert_eq!(metric_count(&metrics, "files_opened"), 4);
+        assert_eq!(metric_count(&metrics, "files_stolen"), 0);
+
+        Ok(())
+    }
+
     /// Verifies that one fast sibling can drain shared files that originated
     /// in more than one other partition.
     #[tokio::test]
