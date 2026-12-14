@@ -8,7 +8,7 @@ use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion_physical_plan::projection::ProjectionExprs;
 use std::fmt;
-use std::io::Read;
+use std::io::{BufRead, Read};
 
 use std::sync::Arc;
 
@@ -200,12 +200,12 @@ impl CsvSource {
 }
 
 impl CsvSource {
-    fn open<R: Read>(
+    fn open<R: BufRead>(
         &self,
         reader: R,
         mapping: Option<&HeaderMapping>,
-    ) -> Result<csv::Reader<R>> {
-        Ok(self.builder(mapping)?.build(reader)?)
+    ) -> Result<csv::reader::BufReader<R>> {
+        Ok(self.builder(mapping)?.build_buffered(reader)?)
     }
 
     fn builder(&self, mapping: Option<&HeaderMapping>) -> Result<csv::ReaderBuilder> {
@@ -853,27 +853,26 @@ impl FileOpener for CsvOpener {
             match result.payload {
                 #[cfg(not(target_arch = "wasm32"))]
                 GetResultPayload::File(file, _) => {
-                    use std::io::{BufRead, BufReader, Cursor};
+                    use std::io::Cursor;
 
-                    let decoder = file_compression_type.convert_read(file)?;
-                    let (decoder, mapping): (Box<dyn Read + Send>, _) = if match_by_header
-                    {
-                        let mut decoder = BufReader::new(decoder);
-                        let mut prefix = Vec::new();
-                        let header = loop {
-                            let eof = decoder.read_until(line_end, &mut prefix)? == 0;
-                            if let Some(header) = config.find_header(&prefix, eof)? {
-                                break header;
-                            }
+                    let mut decoder = file_compression_type.convert_file_read(file)?;
+                    let (decoder, mapping): (Box<dyn BufRead + Send>, _) =
+                        if match_by_header {
+                            let mut prefix = Vec::new();
+                            let header = loop {
+                                let eof = decoder.read_until(line_end, &mut prefix)? == 0;
+                                if let Some(header) = config.find_header(&prefix, eof)? {
+                                    break header;
+                                }
+                            };
+                            let mapping = config.header_mapping(
+                                &header.names,
+                                Arc::clone(&expr_adapter_factory),
+                            )?;
+                            (Box::new(Cursor::new(prefix).chain(decoder)), mapping)
+                        } else {
+                            (decoder, None)
                         };
-                        let mapping = config.header_mapping(
-                            &header.names,
-                            Arc::clone(&expr_adapter_factory),
-                        )?;
-                        (Box::new(Cursor::new(prefix).chain(decoder)), mapping)
-                    } else {
-                        (decoder, None)
-                    };
                     let mut reader = config.open(decoder, mapping.as_deref())?;
 
                     // Use std::iter::from_fn to wrap execution of iterator's next() method.
@@ -1074,6 +1073,90 @@ mod tests {
         let mut source = CsvSource::new(schema).with_csv_options(options);
         source.batch_size = Some(1024);
         source
+    }
+
+    /// The `id` column of every batch `opener` reads from `file`.
+    async fn read_ids(
+        opener: &dyn FileOpener,
+        file: PartitionedFile,
+    ) -> Result<Vec<i64>> {
+        let batches: Vec<RecordBatch> = opener.open(file)?.await?.try_collect().await?;
+        Ok(batches
+            .iter()
+            .flat_map(|b| {
+                let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                ids.values().to_vec()
+            })
+            .collect())
+    }
+
+    /// A CSV file larger than `LOCAL_FILE_READ_SIZE` gives the same rows from
+    /// a local file (a file payload) as from memory (a stream payload): for
+    /// every compression type, with and without matching columns by header,
+    /// and for the uncompressed file read by byte range.
+    #[tokio::test]
+    async fn read_file_larger_than_read_size() -> Result<()> {
+        use datafusion_datasource::LOCAL_FILE_READ_SIZE;
+        use object_store::local::LocalFileSystem;
+        use object_store::memory::InMemory;
+        use std::fmt::Write as _;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let mut data = String::from("id,name\n");
+        let mut rows = 0;
+        while data.len() <= 2 * LOCAL_FILE_READ_SIZE {
+            writeln!(data, "{rows},name {rows}").unwrap();
+            rows += 1;
+        }
+        let expected: Vec<i64> = (0..rows).collect();
+
+        let dir = tempfile::tempdir()?;
+        let local: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+        let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for compression in [
+            FileCompressionType::UNCOMPRESSED,
+            FileCompressionType::GZIP,
+            FileCompressionType::BZIP2,
+            FileCompressionType::XZ,
+            FileCompressionType::ZSTD,
+        ] {
+            let plain = futures::stream::iter([Ok(Bytes::from(data.clone()))]).boxed();
+            let bytes: Vec<Bytes> = compression
+                .convert_to_compress_stream(plain)?
+                .try_collect()
+                .await?;
+            let bytes = Bytes::from(bytes.concat());
+            let size = bytes.len() as u64;
+            let path = Path::from(format!("{}.csv", compression.get_variant()));
+            for store in [&local, &memory] {
+                store.put(&path, bytes.clone().into()).await?;
+                for match_by_header in [false, true] {
+                    let source = csv_source(Arc::clone(&schema), None)
+                        .with_match_columns_by_header(match_by_header);
+                    let opener =
+                        CsvOpener::new(Arc::new(source), compression, Arc::clone(store));
+                    let whole = PartitionedFile::new(path.to_string(), size);
+                    let ids = read_ids(&opener, whole.clone()).await?;
+                    assert!(ids == expected, "{compression:?} {match_by_header}");
+
+                    if !compression.is_compressed() {
+                        let size = size as i64;
+                        let bounds = [0, 5, size / 2 + 3, size - 2, size];
+                        let mut ids = Vec::new();
+                        for range in bounds.windows(2) {
+                            let file = whole.clone().with_range(range[0], range[1]);
+                            ids.extend(read_ids(&opener, file).await?);
+                        }
+                        assert!(ids == expected, "ranges {match_by_header}");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

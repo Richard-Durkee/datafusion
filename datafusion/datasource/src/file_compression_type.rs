@@ -284,6 +284,26 @@ impl FileCompressionType {
             UNCOMPRESSED => Box::new(r),
         })
     }
+
+    /// Given a local file (or any other `Read` where each call is a syscall),
+    /// create a `BufRead` of its decompressed data that reads `r`
+    /// [`LOCAL_FILE_READ_SIZE`] bytes at a time.
+    ///
+    /// [`LOCAL_FILE_READ_SIZE`]: crate::LOCAL_FILE_READ_SIZE
+    pub fn convert_file_read<T: std::io::Read + Send + 'static>(
+        &self,
+        r: T,
+    ) -> Result<Box<dyn std::io::BufRead + Send>> {
+        let r = std::io::BufReader::with_capacity(crate::LOCAL_FILE_READ_SIZE, r);
+        Ok(if self.is_compressed() {
+            // The decoder's own input buffer (8 to 128 KiB) is smaller than
+            // `r`'s, so its reads are served from memory. Only the
+            // decompressed output needs a new buffer.
+            Box::new(std::io::BufReader::new(self.convert_read(r)?))
+        } else {
+            Box::new(r)
+        })
+    }
 }
 
 /// Trait for extending the functionality of the `FileType` enum.
@@ -371,6 +391,42 @@ mod tests {
 
         assert_eq!(string_value, "42\n42\n");
 
+        Ok(())
+    }
+
+    /// `convert_file_read` returns the decompressed bytes of a file larger
+    /// than its read buffer, for every compression type.
+    #[cfg(feature = "compression")]
+    #[tokio::test]
+    async fn convert_file_read_round_trip() -> Result<(), DataFusionError> {
+        use futures::TryStreamExt;
+        use std::io::Read;
+
+        let data: Vec<u8> = (0..crate::LOCAL_FILE_READ_SIZE * 2 + 999)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        for compression in [
+            FileCompressionType::UNCOMPRESSED,
+            FileCompressionType::GZIP,
+            FileCompressionType::BZIP2,
+            FileCompressionType::XZ,
+            FileCompressionType::ZSTD,
+        ] {
+            let plain = futures::stream::iter([Ok(Bytes::from(data.clone()))]).boxed();
+            let compressed: Vec<Bytes> = compression
+                .convert_to_compress_stream(plain)?
+                .try_collect()
+                .await?;
+            let mut file = tempfile::tempfile()?;
+            std::io::Write::write_all(&mut file, &compressed.concat())?;
+            std::io::Seek::rewind(&mut file)?;
+
+            let mut read = Vec::new();
+            compression
+                .convert_file_read(file)?
+                .read_to_end(&mut read)?;
+            assert!(read == data, "{compression:?}");
+        }
         Ok(())
     }
 }

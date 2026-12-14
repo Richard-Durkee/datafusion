@@ -52,6 +52,10 @@ tokio = { workspace = true }
 [lints]
 workspace = true
 
+[dev-dependencies]
+datafusion-datasource = { workspace = true, features = ["compression"] }
+tempfile = { workspace = true }
+
 [lib]
 name = "datafusion_datasource_csv"
 path = "src/mod.rs"

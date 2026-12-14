@@ -60,6 +60,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 pub use table_schema::{TableSchema, TableSchemaBuilder};
 
+/// Size of each `read` when the CSV and JSON scans read a local file
+/// sequentially.
+///
+/// Arrow's CSV and JSON readers and the `bzip2` and `liblzma` decoders read
+/// through an 8 KiB [`std::io::BufReader`] (`flate2` uses 32 KiB), and on a
+/// [`std::fs::File`] each of those reads is a syscall. A larger read cuts the
+/// syscall count, which matters most on FUSE and network filesystems.
+pub const LOCAL_FILE_READ_SIZE: usize = 1024 * 1024;
+
 /// User-defined per-file extension data, keyed by concrete Rust type.
 ///
 /// Re-exported from [`datafusion_common::extensions::Extensions`]; the same

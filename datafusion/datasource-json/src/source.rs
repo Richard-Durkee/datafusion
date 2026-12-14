@@ -4,7 +4,6 @@
 
 //! Execution plan for reading JSON files (line-delimited and array formats)
 
-use std::io::BufReader;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -411,15 +410,13 @@ impl FileOpener for JsonOpener {
             match result.payload {
                 #[cfg(not(target_arch = "wasm32"))]
                 GetResultPayload::File(file, _) => {
-                    let bytes = file_compression_type.convert_read(file)?;
+                    let bytes = file_compression_type.convert_file_read(file)?;
 
                     if newline_delimited {
-                        // NDJSON: use BufReader directly
-                        let reader = BufReader::new(bytes);
                         let arrow_reader = ReaderBuilder::new(schema)
                             .with_batch_size(batch_size)
                             .with_coerce_primitive(coerce_primitive)
-                            .build(reader)?;
+                            .build(bytes)?;
 
                         Ok(futures::stream::iter(arrow_reader)
                             .map(|r| r.map_err(Into::into))
@@ -863,6 +860,85 @@ mod tests {
             .flat_map(|batch| batch.column(1).as_string::<i32>().iter().flatten())
             .map(str::to_string)
             .collect())
+    }
+
+    /// A JSON file larger than `LOCAL_FILE_READ_SIZE` gives the same rows from
+    /// a local file (a file payload) as from memory (a stream payload): for
+    /// every compression type, for newline-delimited JSON and JSON arrays, and
+    /// for uncompressed newline-delimited JSON read by byte range.
+    #[tokio::test]
+    async fn test_read_file_larger_than_read_size() -> Result<()> {
+        use datafusion_datasource::LOCAL_FILE_READ_SIZE;
+        use object_store::local::LocalFileSystem;
+
+        let dir = tempfile::tempdir()?;
+        let local: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(dir.path())?);
+        let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for newline_delimited in [true, false] {
+            let mut data = String::from(if newline_delimited { "" } else { "[" });
+            let mut rows = 0;
+            while data.len() <= 2 * LOCAL_FILE_READ_SIZE {
+                if newline_delimited {
+                    writeln!(data, r#"{{"id": {rows}, "name": "user {rows}"}}"#).ok();
+                } else {
+                    let sep = if rows == 0 { "" } else { "," };
+                    write!(data, r#"{sep}{{"id": {rows}, "name": "user {rows}"}}"#).ok();
+                }
+                rows += 1;
+            }
+            if !newline_delimited {
+                data.push(']');
+            }
+            let expected: Vec<String> = (0..rows).map(|i| format!("user {i}")).collect();
+
+            for compression in [
+                FileCompressionType::UNCOMPRESSED,
+                FileCompressionType::GZIP,
+                FileCompressionType::BZIP2,
+                FileCompressionType::XZ,
+                FileCompressionType::ZSTD,
+            ] {
+                let plain =
+                    futures::stream::iter([Ok(Bytes::from(data.clone()))]).boxed();
+                let bytes: Vec<Bytes> = compression
+                    .convert_to_compress_stream(plain)?
+                    .try_collect()
+                    .await?;
+                let bytes = Bytes::from(bytes.concat());
+                let size = bytes.len() as u64;
+                let path = Path::from(format!(
+                    "{newline_delimited}-{}.json",
+                    compression.get_variant()
+                ));
+                for store in [&local, &memory] {
+                    store.put(&path, PutPayload::from(bytes.clone())).await?;
+                    let whole = PartitionedFile::new(path.to_string(), size);
+                    let names = read_names(
+                        store,
+                        whole.clone(),
+                        newline_delimited,
+                        false,
+                        compression,
+                    )
+                    .await?;
+                    assert!(names == expected, "{newline_delimited} {compression:?}");
+
+                    if newline_delimited && !compression.is_compressed() {
+                        let size = size as i64;
+                        let mut names = Vec::new();
+                        for range in [0, 5, size / 2 + 3, size - 2, size].windows(2) {
+                            let file = whole.clone().with_range(range[0], range[1]);
+                            names.extend(
+                                read_names(store, file, true, false, compression).await?,
+                            );
+                        }
+                        assert!(names == expected, "ranges");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Two rows with a boolean and a number in the string column `name`.

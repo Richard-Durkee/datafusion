@@ -85,18 +85,19 @@ async fn get_stream(
         ..Default::default()
     };
     let result = store.get_opts(&location, opts).await?;
-
     #[cfg(not(target_arch = "wasm32"))]
     if let GetResultPayload::File(mut file, _path) = result.payload {
-        use std::io::{Read, Seek, SeekFrom};
-        const CHUNK_SIZE: u64 = 8 * 1024;
+        // The store clamps the requested range to the file's length, as the
+        // other stores and `GetResult::into_stream` do.
+        let range = result.range;
+        use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
-        file.seek(SeekFrom::Start(range.start)).map_err(|e| {
-            object_store::Error::Generic {
-                store: "local",
-                source: Box::new(e),
-            }
-        })?;
+        let io_error = |e: std::io::Error| object_store::Error::Generic {
+            store: "local",
+            source: Box::new(e),
+        };
+
+        file.seek(SeekFrom::Start(range.start)).map_err(io_error)?;
 
         return Ok(futures::stream::try_unfold(
             (file, range.end - range.start),
@@ -104,24 +105,36 @@ async fn get_stream(
                 if remaining == 0 {
                     return Ok(None);
                 }
-                let to_read = remaining.min(CHUNK_SIZE);
-                let cap = usize::try_from(to_read).map_err(|e| {
-                    object_store::Error::Generic {
-                        store: "local",
-                        source: Box::new(e),
-                    }
-                })?;
+                let cap = usize::try_from(remaining)
+                    .map_or(crate::LOCAL_FILE_READ_SIZE, |r| {
+                        r.min(crate::LOCAL_FILE_READ_SIZE)
+                    });
 
-                let mut buf = Vec::with_capacity(cap);
-                let read =
-                    (&mut file)
-                        .take(to_read)
-                        .read_to_end(&mut buf)
-                        .map_err(|e| object_store::Error::Generic {
-                            store: "local",
-                            source: Box::new(e),
-                        })?;
-                Ok(Some((Bytes::from(buf), (file, remaining - read as u64))))
+                // Fill the whole chunk with as few `read` calls as possible.
+                // `read_to_end` would start at 8 KiB and double, so a large
+                // chunk would still take several syscalls.
+                let mut buf = vec![0; cap];
+                let mut filled = 0;
+                while filled < cap {
+                    match file.read(&mut buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) => return Err(io_error(e)),
+                    }
+                }
+                if filled == 0 {
+                    // The file was truncated after `get_opts` read its size.
+                    // Without this the stream would yield empty chunks forever.
+                    return Err(io_error(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        format!(
+                            "file ended {remaining} bytes before the end of the range"
+                        ),
+                    )));
+                }
+                buf.truncate(filled);
+                Ok(Some((Bytes::from(buf), (file, remaining - filled as u64))))
             },
         )
         .boxed());
@@ -873,5 +886,85 @@ mod tests {
             combined.extend(r2);
             assert_eq!(combined, data, "combined chunk_size={cs}");
         }
+    }
+
+    /// Lines of varying length, `size` bytes or a little more.
+    fn lines(size: usize) -> Vec<u8> {
+        let mut data = Vec::with_capacity(size + 64);
+        let mut i = 0;
+        while data.len() < size {
+            data.extend(format!("{i},{}\n", "x".repeat(i % 97)).as_bytes());
+            i += 1;
+        }
+        data
+    }
+
+    /// A local file larger than [`crate::LOCAL_FILE_READ_SIZE`], read in
+    /// partitions whose boundaries fall mid-line, gives the same bytes as the
+    /// in-memory store, and the partitions add up to the file.
+    #[tokio::test]
+    async fn test_local_file_larger_than_read_size() {
+        use object_store::ObjectStoreExt;
+        use object_store::local::LocalFileSystem;
+
+        let data = lines(2 * crate::LOCAL_FILE_READ_SIZE + 12345);
+        let file_size = data.len() as u64;
+        let dir = tempfile::tempdir().unwrap();
+        let local: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let path = object_store::path::Path::from("data.csv");
+        local.put(&path, data.clone().into()).await.unwrap();
+        let (memory, memory_path) = make_chunked_store(&data, usize::MAX).await;
+
+        let bounds = [0, 1000, file_size / 2 + 7, file_size - 3, file_size];
+        let mut combined = Vec::new();
+        for range in bounds.windows(2) {
+            let read = |store: &Arc<dyn ObjectStore>, path: &object_store::path::Path| {
+                let (store, path) = (Arc::clone(store), path.clone());
+                async move {
+                    collect_stream(
+                        AlignedBoundaryStream::new(
+                            store, path, range[0], range[1], file_size, b'\n',
+                        )
+                        .await
+                        .unwrap(),
+                    )
+                    .await
+                }
+            };
+            let from_file = read(&local, &path).await;
+            assert_eq!(from_file, read(&memory, &memory_path).await, "{range:?}");
+            combined.extend(from_file);
+        }
+        assert_eq!(combined, data);
+    }
+
+    /// A local file that is shorter than the size the scan was planned with
+    /// gives what it holds, like the in-memory store.
+    #[tokio::test]
+    async fn test_local_file_shorter_than_planned() {
+        use object_store::ObjectStoreExt;
+        use object_store::local::LocalFileSystem;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let path = object_store::path::Path::from("data.csv");
+        let data = lines(100);
+        store.put(&path, data.clone().into()).await.unwrap();
+        let (memory, memory_path) = make_chunked_store(&data, usize::MAX).await;
+
+        // Planned with a size larger than the file.
+        let planned = data.len() as u64 + 50;
+        let read = |store, path| async move {
+            collect_stream(
+                AlignedBoundaryStream::new(store, path, 0, planned, planned, b'\n')
+                    .await
+                    .unwrap(),
+            )
+            .await
+        };
+        assert_eq!(read(store, path).await, data);
+        assert_eq!(read(memory, memory_path).await, data);
     }
 }
