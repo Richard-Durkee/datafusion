@@ -143,6 +143,34 @@ Summaries:
 +-----------+----------+-----------+-----------+-----------+-----------+-------+
 ```
 
+When requests touch more than one path, the summaries (in both `summary` and
+`trace` mode) also show how requests and bytes are spread across paths, and the
+paths with the most requests. This helps spot a fixed number of requests made
+for every file, which adds up when reading many small files from remote
+storage. `List` requests are not counted, since their path is a prefix rather
+than a file. Bytes are the sizes of `Get` responses and `Put` bodies, so a path
+that was only written with a multipart upload shows 0 B.
+
+```text
+Requests per path (1000 paths, excluding List):
++-------------------+---------+---------+---------+------------+
+| Metric            | min     | median  | max     | sum        |
++-------------------+---------+---------+---------+------------+
+| requests per path | 1       | 1       | 1       | 1000       |
+| bytes per path    | 45568 B | 47091 B | 49860 B | 47073607 B |
++-------------------+---------+---------+---------+------------+
+Top 5 paths by requests:
++----------------------------------------------+----------+---------+
+| path                                         | requests | bytes   |
++----------------------------------------------+----------+---------+
+| data/lineitem/p=115/37xAJ3thXECfyBAM.parquet | 1        | 49860 B |
+| data/lineitem/p=10/37xAJ3thXECfyBAM.parquet  | 1        | 49736 B |
+| data/lineitem/p=596/37xAJ3thXECfyBAM.parquet | 1        | 49507 B |
+| data/lineitem/p=281/37xAJ3thXECfyBAM.parquet | 1        | 48440 B |
+| data/lineitem/p=755/37xAJ3thXECfyBAM.parquet | 1        | 48360 B |
++----------------------------------------------+----------+---------+
+```
+
 ## Supported SQL
 
 In addition to the normal [SQL supported in DataFusion], `datafusion-cli` also

@@ -10,7 +10,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::object_storage::instrumented::{
-    InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry, RequestSummaries,
+    InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry, PathSummaries,
+    RequestSummaries,
 };
 use crate::print_format::{PrintFormat, TableOptions};
 
@@ -300,19 +301,24 @@ impl PrintOptions {
 
                         writeln!(writer, "Summaries:")?;
                         let summaries = RequestSummaries::new(&requests);
-                        let batch = summaries.to_batch();
-                        PrintFormat::Table.print_batches_with_options(
-                            writer,
-                            batch.schema(),
-                            &[batch],
-                            TableOptions {
-                                maxrows: MaxRows::Unlimited,
-                                width,
-                                explain_format: None,
-                            },
-                            true,
-                            &FormatOptions::default(),
-                        )?;
+                        print_table(writer, summaries.to_batch(), width)?;
+
+                        // With a single path the summary above already says it all
+                        let paths = PathSummaries::new(&requests);
+                        if paths.num_paths() > 1 {
+                            writeln!(
+                                writer,
+                                "Requests per path ({} paths, excluding List):",
+                                paths.num_paths()
+                            )?;
+                            print_table(writer, paths.distribution_batch(), width)?;
+                            writeln!(
+                                writer,
+                                "Top {} paths by requests:",
+                                paths.num_paths().min(PathSummaries::TOP_N)
+                            )?;
+                            print_table(writer, paths.top_paths_batch(), width)?;
+                        }
                     }
                 }
             }
@@ -320,6 +326,25 @@ impl PrintOptions {
 
         Ok(())
     }
+}
+
+fn print_table<W: io::Write>(
+    writer: &mut W,
+    batch: RecordBatch,
+    width: Option<u16>,
+) -> Result<()> {
+    PrintFormat::Table.print_batches_with_options(
+        writer,
+        batch.schema(),
+        &[batch],
+        TableOptions {
+            maxrows: MaxRows::Unlimited,
+            width,
+            explain_format: None,
+        },
+        true,
+        &FormatOptions::default(),
+    )
 }
 
 #[cfg(test)]
@@ -366,6 +391,54 @@ mod tests {
         assert!(out_str.contains(&exec_out));
         assert!(out_str.contains(OBJECT_STORE_PROFILING_HEADER));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_output_requests_per_path() -> Result<()> {
+        use datafusion::execution::object_store::ObjectStoreRegistry;
+        use object_store::{ObjectStoreExt, PutPayload, path::Path};
+
+        let instrumented_registry = Arc::new(
+            InstrumentedObjectStoreRegistry::new()
+                .with_profile_mode(InstrumentedObjectStoreMode::Summary),
+        );
+        let url = "mem://test".parse().unwrap();
+        instrumented_registry
+            .register_store(&url, Arc::new(object_store::memory::InMemory::new()));
+        let store = instrumented_registry.get_store(&url)?;
+        let print_options = PrintOptions {
+            format: PrintFormat::Automatic,
+            quiet: false,
+            maxrows: MaxRows::Unlimited,
+            target_width: TargetWidth::Auto,
+            color: true,
+            instrumented_registry: Arc::clone(&instrumented_registry),
+        };
+        let a = Path::from("a");
+        store.put(&a, PutPayload::from_static(b"data")).await?;
+        let mut out = Vec::new();
+
+        // One path: no per-path section
+        print_options.write_output(&mut out, "", None)?;
+        let out_str = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(out_str.contains("Summaries:"));
+        assert!(!out_str.contains("Requests per path"));
+
+        store.get_range(&a, 0..2).await?;
+        store.get_range(&a, 2..4).await?;
+        store.head(&a).await?;
+        store.get(&a).await?;
+        let b = Path::from("b");
+        store.put(&b, PutPayload::from_static(b"data")).await?;
+        print_options.write_output(&mut out, "", None)?;
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            out_str.contains("Requests per path (2 paths, excluding List):"),
+            "{out_str}"
+        );
+        assert!(out_str.contains("| a    | 4        | 8 B   |"), "{out_str}");
+        assert!(out_str.contains("| b    | 1        | 4 B   |"), "{out_str}");
         Ok(())
     }
 }

@@ -682,6 +682,115 @@ impl RequestSummaries {
     }
 }
 
+/// Per-path request counts and bytes for the requests recorded in an
+/// [`InstrumentedObjectStore`], used to spot per-file request amplification
+/// (for example several range requests per file when reading Parquet
+/// metadata).
+///
+/// `List` requests are excluded since their path is a prefix, not an object.
+pub struct PathSummaries {
+    /// (path, request count, bytes), sorted by request count then bytes,
+    /// descending
+    paths: Vec<(Path, usize, usize)>,
+}
+
+impl PathSummaries {
+    /// Number of paths listed by [`Self::top_paths_batch`]
+    pub const TOP_N: usize = 5;
+
+    /// Groups the input [`RequestDetails`] by path
+    pub fn new(requests: &[RequestDetails]) -> Self {
+        let mut by_path: HashMap<&Path, (usize, usize)> = HashMap::new();
+        for rd in requests.iter().filter(|rd| rd.op != Operation::List) {
+            let entry = by_path.entry(&rd.path).or_default();
+            entry.0 += 1;
+            entry.1 += rd.size.unwrap_or(0);
+        }
+        let mut paths: Vec<_> = by_path
+            .into_iter()
+            .map(|(path, (count, bytes))| (path.clone(), count, bytes))
+            .collect();
+        paths.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+        Self { paths }
+    }
+
+    /// Number of distinct paths
+    pub fn num_paths(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// Distribution of requests and bytes per path, as a table like:
+    /// ```text
+    /// +-------------------+--------+--------+--------+----------+
+    /// | Metric            | min    | median | max    | sum      |
+    /// +-------------------+--------+--------+--------+----------+
+    /// | requests per path | 1      | 2      | 3      | 6        |
+    /// | bytes per path    | 100 B  | 200 B  | 300 B  | 600 B    |
+    /// +-------------------+--------+--------+--------+----------+
+    /// ```
+    pub fn distribution_batch(&self) -> RecordBatch {
+        let requests: Vec<usize> = self.paths.iter().map(|p| p.1).collect();
+        let bytes: Vec<usize> = self.paths.iter().map(|p| p.2).collect();
+        let (req_min, req_median, req_max, req_sum) = distribution(requests);
+        let (bytes_min, bytes_median, bytes_max, bytes_sum) = distribution(bytes);
+        let fmt = |v: Option<usize>, unit: &str| v.map(|v| format!("{v}{unit}"));
+        let col = |r: Option<usize>, b: Option<usize>| -> ArrayRef {
+            Arc::new(StringArray::from(vec![fmt(r, ""), fmt(b, " B")]))
+        };
+        RecordBatch::try_from_iter(vec![
+            (
+                "Metric",
+                Arc::new(StringArray::from(vec![
+                    "requests per path",
+                    "bytes per path",
+                ])) as ArrayRef,
+            ),
+            ("min", col(req_min, bytes_min)),
+            ("median", col(req_median, bytes_median)),
+            ("max", col(req_max, bytes_max)),
+            ("sum", col(Some(req_sum), Some(bytes_sum))),
+        ])
+        .expect("Created the batch correctly")
+    }
+
+    /// The [`Self::TOP_N`] paths with the most requests, as a table like:
+    /// ```text
+    /// +-------+----------+-------+
+    /// | path  | requests | bytes |
+    /// +-------+----------+-------+
+    /// | test3 | 3        | 300 B |
+    /// | test2 | 2        | 200 B |
+    /// +-------+----------+-------+
+    /// ```
+    pub fn top_paths_batch(&self) -> RecordBatch {
+        let top = &self.paths[..self.paths.len().min(Self::TOP_N)];
+        let paths: StringArray = top.iter().map(|p| Some(p.0.to_string())).collect();
+        let requests: StringArray = top.iter().map(|p| Some(p.1.to_string())).collect();
+        let bytes: StringArray = top.iter().map(|p| Some(format!("{} B", p.2))).collect();
+        RecordBatch::try_from_iter(vec![
+            ("path", Arc::new(paths) as ArrayRef),
+            ("requests", Arc::new(requests) as ArrayRef),
+            ("bytes", Arc::new(bytes) as ArrayRef),
+        ])
+        .expect("Created the batch correctly")
+    }
+}
+
+/// Returns (min, median, max, sum) of `values`. The median of an even number
+/// of values is the lower of the two middle values.
+fn distribution(
+    mut values: Vec<usize>,
+) -> (Option<usize>, Option<usize>, Option<usize>, usize) {
+    values.sort_unstable();
+    let median = values.len().checked_sub(1).map(|i| values[i / 2]);
+    (
+        values.first().copied(),
+        median,
+        values.last().copied(),
+        values.iter().sum(),
+    )
+}
+
 /// Summary statistics for a particular type of [`Operation`] (e.g. `GET` or `PUT`)
 /// in an [`InstrumentedObjectStore`]'s [`RequestDetails`]
 pub struct RequestSummary {
@@ -1380,6 +1489,68 @@ mod tests {
         | Get       | duration |     |     |     |     | 1     |
         | Get       | size     |     |     |     |     | 1     |
         +-----------+----------+-----+-----+-----+-----+-------+
+        ");
+    }
+
+    fn path_request(op: Operation, path: &str, size: Option<usize>) -> RequestDetails {
+        RequestDetails {
+            op,
+            path: Path::from(path),
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            duration_nanos: Arc::new(AtomicU64::new(1)),
+            size,
+            range: None,
+            extra_display: None,
+        }
+    }
+
+    #[test]
+    fn path_summaries() {
+        let empty = PathSummaries::new(&[]);
+        assert_eq!(empty.num_paths(), 0);
+        assert_snapshot!(pretty_format_batches(&[empty.distribution_batch()]).unwrap(), @r"
+        +-------------------+-----+--------+-----+-----+
+        | Metric            | min | median | max | sum |
+        +-------------------+-----+--------+-----+-----+
+        | requests per path |     |        |     | 0   |
+        | bytes per path    |     |        |     | 0 B |
+        +-------------------+-----+--------+-----+-----+
+        ");
+
+        let mut requests = vec![
+            path_request(Operation::List, "dir", None),
+            path_request(Operation::Head, "dir/a", None),
+            path_request(Operation::Get, "dir/a", Some(100)),
+            path_request(Operation::Get, "dir/b", Some(10)),
+        ];
+        for _ in 0..3 {
+            requests.push(path_request(Operation::Get, "dir/c", Some(50)));
+        }
+        for p in ["dir/d", "dir/e", "dir/f"] {
+            requests.push(path_request(Operation::Get, p, Some(1)));
+        }
+
+        let summaries = PathSummaries::new(&requests);
+        // List is excluded, so "dir" is not a path
+        assert_eq!(summaries.num_paths(), 6);
+        assert_snapshot!(pretty_format_batches(&[summaries.distribution_batch()]).unwrap(), @r"
+        +-------------------+-----+--------+-------+-------+
+        | Metric            | min | median | max   | sum   |
+        +-------------------+-----+--------+-------+-------+
+        | requests per path | 1   | 1      | 3     | 9     |
+        | bytes per path    | 1 B | 1 B    | 150 B | 263 B |
+        +-------------------+-----+--------+-------+-------+
+        ");
+        assert_snapshot!(pretty_format_batches(&[summaries.top_paths_batch()]).unwrap(), @r"
+        +-------+----------+-------+
+        | path  | requests | bytes |
+        +-------+----------+-------+
+        | dir/c | 3        | 150 B |
+        | dir/a | 2        | 100 B |
+        | dir/b | 1        | 10 B  |
+        | dir/d | 1        | 1 B   |
+        | dir/e | 1        | 1 B   |
+        +-------+----------+-------+
         ");
     }
 }
