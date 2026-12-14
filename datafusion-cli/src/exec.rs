@@ -11,7 +11,7 @@ use crate::{
     command::{Command, OutputFormat},
     helper::CliHelper,
     object_storage::{get_object_store, stdin::StdinUtils},
-    print_options::{MaxRows, PrintOptions, TargetWidth},
+    print_options::{MaxRows, PrintOptions, StatementTiming, TargetWidth},
 };
 use datafusion::common::instant::Instant;
 use datafusion::common::{plan_datafusion_err, plan_err};
@@ -250,6 +250,7 @@ impl StatementExecutor {
         let (df, adjusted) = self
             .create_and_execute_logical_plan(ctx, print_options)
             .await?;
+        let report_planning = adjusted.report_planning;
         let (print_options, table_options) = adjusted.into_options();
         let df = if table_options.explain_format == Some(ExplainFormat::Tree)
             && print_options.format == PrintFormat::Table
@@ -275,6 +276,10 @@ impl StatementExecutor {
             df
         };
         let physical_plan = df.create_physical_plan().await?;
+        let timing = StatementTiming {
+            start: now,
+            planning: report_planning.then(|| now.elapsed()),
+        };
         let task_ctx = ctx.task_ctx();
         let options = task_ctx.session_config().options();
 
@@ -295,7 +300,7 @@ impl StatementExecutor {
             print_options
                 .print_stream_with_width(
                     stream,
-                    now,
+                    timing,
                     &options.format,
                     table_options.width,
                 )
@@ -326,7 +331,7 @@ impl StatementExecutor {
             print_options.print_batches_with_options(
                 schema,
                 &results,
-                now,
+                timing,
                 row_count,
                 &options.format,
                 table_options,
@@ -375,6 +380,9 @@ struct AdjustedPrintOptions {
     inner: PrintOptions,
     width: Option<u16>,
     explain_format: Option<ExplainFormat>,
+    /// Whether to report planning time. DDL and statements such as `SET` run
+    /// while being planned, so a planning time would hide their real work.
+    report_planning: bool,
 }
 
 impl AdjustedPrintOptions {
@@ -383,6 +391,7 @@ impl AdjustedPrintOptions {
             width: inner.target_width.resolve(),
             inner,
             explain_format: None,
+            report_planning: true,
         }
     }
     /// Adjust print options based on any statement specific requirements
@@ -411,6 +420,13 @@ impl AdjustedPrintOptions {
         ) {
             self.inner.maxrows = MaxRows::Unlimited;
         }
+        self.report_planning = match plan {
+            LogicalPlan::Ddl(_) => false,
+            LogicalPlan::Statement(statement) => {
+                matches!(statement, datafusion::logical_expr::Statement::Execute(_))
+            }
+            _ => true,
+        };
         self
     }
 

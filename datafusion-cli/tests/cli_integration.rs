@@ -578,6 +578,44 @@ fn test_cli_format<'a>(#[case] format: &'a str) {
     assert_cmd_snapshot!(cmd);
 }
 
+/// A query's `Elapsed` line also reports how long planning took, and planning
+/// is part of the elapsed time. DDL runs while it is planned, so its line has
+/// no planning time.
+#[test]
+fn test_cli_reports_planning_time() {
+    let output = cli()
+        .args([
+            "--command",
+            "CREATE TABLE t AS VALUES (1), (2); SELECT count(*) FROM t;",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "datafusion-cli failed:\n{stdout}\n{stderr}"
+    );
+
+    let timing_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("Elapsed "))
+        .collect();
+    let [ddl_line, query_line] = timing_lines[..] else {
+        panic!("expected two Elapsed lines, got:\n{stdout}");
+    };
+    assert!(!ddl_line.contains("Planning"), "{ddl_line:?}");
+
+    // e.g. "Elapsed 0.012 seconds. Planning 0.004 seconds."
+    let parse = |s: &str| s.parse::<f64>().unwrap();
+    let rest = query_line.strip_prefix("Elapsed ").unwrap();
+    let (elapsed, rest) = rest
+        .split_once(" seconds. Planning ")
+        .unwrap_or_else(|| panic!("no planning time in {query_line:?}"));
+    let planning = rest.strip_suffix(" seconds.").unwrap();
+    assert!(parse(planning) <= parse(elapsed), "{query_line:?}");
+}
+
 #[rstest]
 #[case("no_track", ["--top-memory-consumers", "0"])]
 #[case("top2", ["--top-memory-consumers", "2"])]

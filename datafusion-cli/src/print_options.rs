@@ -8,6 +8,7 @@ use std::num::NonZeroU16;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::object_storage::instrumented::{
     InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry, RequestSummaries,
@@ -136,11 +137,38 @@ pub struct PrintOptions {
     pub instrumented_registry: Arc<InstrumentedObjectStoreRegistry>,
 }
 
+/// When a statement started, and how long it spent planning.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StatementTiming {
+    /// When the statement started, before logical planning.
+    pub start: Instant,
+    /// Time from `start` until the physical plan was created, if known.
+    pub planning: Option<Duration>,
+}
+
+impl From<Instant> for StatementTiming {
+    fn from(start: Instant) -> Self {
+        Self {
+            start,
+            planning: None,
+        }
+    }
+}
+
 // Returns the query execution details formatted
 fn get_execution_details_formatted(
     row_count: usize,
     maxrows: MaxRows,
-    query_start_time: Instant,
+    timing: StatementTiming,
+) -> String {
+    format_execution_details(row_count, maxrows, timing.start.elapsed(), timing.planning)
+}
+
+fn format_execution_details(
+    row_count: usize,
+    maxrows: MaxRows,
+    elapsed: Duration,
+    planning: Option<Duration>,
 ) -> String {
     let nrows_shown_msg = match maxrows {
         MaxRows::Limited(nrows) if nrows < row_count => {
@@ -149,11 +177,16 @@ fn get_execution_details_formatted(
         _ => String::new(),
     };
 
+    let planning_msg = planning
+        .map(|planning| format!(" Planning {:.3} seconds.", planning.as_secs_f64()))
+        .unwrap_or_default();
+
     format!(
-        "{} row(s) fetched. {}\nElapsed {:.3} seconds.\n",
+        "{} row(s) fetched. {}\nElapsed {:.3} seconds.{}\n",
         row_count,
         nrows_shown_msg,
-        query_start_time.elapsed().as_secs_f64()
+        elapsed.as_secs_f64(),
+        planning_msg
     )
 }
 
@@ -170,7 +203,7 @@ impl PrintOptions {
         self.print_batches_with_options(
             schema,
             batches,
-            query_start_time,
+            query_start_time.into(),
             row_count,
             format_options,
             TableOptions {
@@ -185,7 +218,7 @@ impl PrintOptions {
         &self,
         schema: SchemaRef,
         batches: &[RecordBatch],
-        query_start_time: Instant,
+        timing: StatementTiming,
         row_count: usize,
         format_options: &FormatOptions,
         table_options: TableOptions,
@@ -210,7 +243,7 @@ impl PrintOptions {
 
         self.write_output(
             &mut writer,
-            &get_execution_details_formatted(row_count, maxrows, query_start_time),
+            &get_execution_details_formatted(row_count, maxrows, timing),
             width,
         )
     }
@@ -224,7 +257,7 @@ impl PrintOptions {
     ) -> Result<()> {
         self.print_stream_with_width(
             stream,
-            query_start_time,
+            query_start_time.into(),
             format_options,
             self.target_width.resolve(),
         )
@@ -234,7 +267,7 @@ impl PrintOptions {
     pub(crate) async fn print_stream_with_width(
         &self,
         mut stream: Pin<Box<dyn RecordBatchStream>>,
-        query_start_time: Instant,
+        timing: StatementTiming,
         format_options: &FormatOptions,
         width: Option<u16>,
     ) -> Result<()> {
@@ -264,11 +297,8 @@ impl PrintOptions {
             with_header = false;
         }
 
-        let formatted_exec_details = get_execution_details_formatted(
-            row_count,
-            MaxRows::Unlimited,
-            query_start_time,
-        );
+        let formatted_exec_details =
+            get_execution_details_formatted(row_count, MaxRows::Unlimited, timing);
 
         self.write_output(&mut writer, &formatted_exec_details, width)
     }
@@ -327,6 +357,31 @@ mod tests {
     use datafusion::error::Result;
 
     use super::*;
+
+    #[test]
+    fn execution_details_with_planning_time() {
+        let details = format_execution_details(
+            3,
+            MaxRows::Unlimited,
+            Duration::from_millis(389),
+            Some(Duration::from_millis(71)),
+        );
+        assert_eq!(
+            details,
+            "3 row(s) fetched. \nElapsed 0.389 seconds. Planning 0.071 seconds.\n"
+        );
+
+        let details = format_execution_details(
+            3,
+            MaxRows::Limited(2),
+            Duration::from_millis(389),
+            None,
+        );
+        assert_eq!(
+            details,
+            "3 row(s) fetched. (First 2 displayed. Use --maxrows to adjust)\nElapsed 0.389 seconds.\n"
+        );
+    }
 
     #[test]
     fn write_output() -> Result<()> {

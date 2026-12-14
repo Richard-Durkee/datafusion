@@ -62,6 +62,24 @@ so a single node can exceed a narrower target.
 
 With `auto`, redirected output is unlimited. CSV, TSV, and JSON output is unchanged.
 
+## Timing
+
+After each statement, `datafusion-cli` prints how long it took. For queries,
+`EXPLAIN`, `INSERT`, `COPY` and `EXECUTE` it also prints how much of that time
+was spent planning: building the logical plan, optimizing it, and creating the
+physical plan. The rest is execution.
+
+```text
+100 row(s) fetched. (First 40 displayed. Use --maxrows to adjust)
+Elapsed 1.181 seconds. Planning 0.027 seconds.
+```
+
+Planning includes any work the planner does on the data source, such as
+listing files and reading Parquet metadata. Statements that do all their work
+before execution starts, such as `CREATE TABLE` or `SET`, print only the
+elapsed time.
+`--quiet` hides both.
+
 ## Commands
 
 Available commands inside DataFusion CLI are:
