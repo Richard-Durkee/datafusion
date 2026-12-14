@@ -1775,6 +1775,11 @@ impl ExecutionPlan for HashJoinExec {
             .with_category(MetricCategory::Rows)
             .counter(ARRAY_MAP_CREATED_COUNT_METRIC_NAME, partition);
 
+        // Wall time from this partition's first poll until its probe can start.
+        // It is waiting, not work, so it is not part of `elapsed_compute`.
+        let build_wait_time =
+            MetricBuilder::new(&self.metrics).subset_time("build_wait_time", partition);
+
         // Initialize build_accumulator lazily with runtime partition counts (only if enabled)
         // Use RepartitionExec's random state (seeds: 0,0,0,0) for partition routing
         let repartition_random_state = REPARTITION_RANDOM_STATE;
@@ -1901,6 +1906,7 @@ impl ExecutionPlan for HashJoinExec {
                 left_fut,
                 build_accumulator,
                 join_metrics.clone(),
+                build_wait_time,
             );
             let config = BatchedJoinProcessorConfig {
                 on_right,
@@ -1955,6 +1961,7 @@ impl ExecutionPlan for HashJoinExec {
             right_stream,
             self.random_state.random_state().clone(),
             join_metrics,
+            build_wait_time,
             column_indices_after_projection,
             self.null_equality,
             HashJoinStreamState::WaitBuildSide,
@@ -3660,12 +3667,15 @@ mod tests {
     use crate::filter::FilterExecBuilder;
     use crate::joins::hash_join::stream::lookup_join_hashmap;
     use crate::statistics::StatisticsContext;
+    use crate::stream::RecordBatchStreamAdapter;
     use crate::test::{TestMemoryExec, assert_join_metrics, exec::StatisticsExec};
     use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions};
     use crate::{
         common, expressions::Column, repartition::RepartitionExec, test::build_table_i32,
         test::exec::MockExec,
     };
+    use datafusion_common::instant::Instant;
+    use std::fmt;
 
     use crate::joins::join_hash_map::ProbeOffset::AtRow;
     use arrow::array::{
@@ -4436,6 +4446,139 @@ mod tests {
         let metrics = join.metrics().unwrap();
 
         Ok((columns, batches, metrics))
+    }
+
+    /// Sleeps `delay` before yielding each batch of `input`, to simulate a
+    /// build side that takes a while to arrive.
+    #[derive(Debug)]
+    struct DelayedExec {
+        input: Arc<dyn ExecutionPlan>,
+        delay: std::time::Duration,
+    }
+
+    impl DisplayAs for DelayedExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "DelayedExec")
+        }
+    }
+
+    impl ExecutionPlan for DelayedExec {
+        fn name(&self) -> &str {
+            "DelayedExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.input.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.input]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self {
+                input: Arc::clone(&children[0]),
+                delay: self.delay,
+            }))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            let stream = self.input.execute(partition, context)?;
+            let schema = stream.schema();
+            let delay = self.delay;
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                stream.then(move |item| async move {
+                    tokio::time::sleep(delay).await;
+                    item
+                }),
+            )))
+        }
+    }
+
+    fn metric_duration(metrics: &MetricsSet, name: &str) -> std::time::Duration {
+        std::time::Duration::from_nanos(
+            metrics.sum_by_name(name).map(|m| m.as_usize()).unwrap_or(0) as u64,
+        )
+    }
+
+    /// `build_wait_time` is the wall time a probe partition waits for the
+    /// build side. It covers a slow build input, which `build_time` and
+    /// `elapsed_compute` leave out. Inner joins use `RegularHashJoinStream`
+    /// and semi joins use `HashJoinStream`, so both are checked.
+    #[rstest]
+    #[tokio::test]
+    async fn build_wait_time_includes_slow_build_input(
+        #[values(JoinType::Inner, JoinType::LeftSemi)] join_type: JoinType,
+        #[values(PartitionMode::CollectLeft, PartitionMode::Partitioned)]
+        mode: PartitionMode,
+    ) -> Result<()> {
+        let delay = std::time::Duration::from_millis(100);
+        let left: Arc<dyn ExecutionPlan> = Arc::new(DelayedExec {
+            input: build_table(
+                ("a1", &vec![1, 2, 3]),
+                ("b1", &vec![4, 5, 6]),
+                ("c1", &vec![7, 8, 9]),
+            ),
+            delay,
+        });
+        let right = build_table(
+            ("a2", &vec![10, 20, 30]),
+            ("b1", &vec![4, 5, 7]),
+            ("c2", &vec![70, 80, 90]),
+        );
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        )];
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &join_type,
+            None,
+            mode,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+
+        let start = Instant::now();
+        let batches =
+            common::collect(join.execute(0, Arc::new(TaskContext::default()))?).await?;
+        let wall_time = start.elapsed();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+
+        let metrics = join.metrics().unwrap();
+        let build_wait_time = metric_duration(&metrics, "build_wait_time");
+        let elapsed_compute = metric_duration(&metrics, "elapsed_compute");
+        assert!(
+            build_wait_time >= delay,
+            "build_wait_time ({build_wait_time:?}) should include the build input delay ({delay:?})"
+        );
+        assert!(
+            build_wait_time <= wall_time,
+            "build_wait_time ({build_wait_time:?}) exceeds the wall time ({wall_time:?})"
+        );
+        assert!(
+            elapsed_compute < delay,
+            "elapsed_compute ({elapsed_compute:?}) should not include the build wait"
+        );
+        Ok(())
     }
 
     #[apply(hash_join_exec_configs)]

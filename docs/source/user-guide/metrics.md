@@ -35,9 +35,20 @@ DataFusion operators expose runtime metrics so you can understand where time is 
 `elapsed_compute` metric is the sum of the build-side collection time and the
 subsequent join processing time.
 
+`build_wait_time` is wall time, not CPU time, so it is not part of
+`elapsed_compute`. It includes waiting for the build input and for sibling
+partitions to report their dynamic filter data. In `CollectLeft` mode every
+partition waits for the same shared build, so a large value on every partition
+means the probe side sat idle until the build finished. In `Partitioned` mode
+each partition builds its own hash table, so the value is roughly that
+partition's build input time plus its build time. With dynamic filters, it also
+includes waiting for the slowest sibling partition to finish its build. A
+partition that is cancelled or fails before its build is ready records nothing.
+
 | Metric                  | Description                                                                                               |
 | ----------------------- | --------------------------------------------------------------------------------------------------------- |
 | build_time              | Total time spent collecting and building the build side of the join.                                      |
+| build_wait_time         | Wall time each partition waited, from its first poll until it could start reading the probe side.         |
 | build_input_batches     | Number of input batches consumed from the build side.                                                     |
 | build_input_rows        | Number of input rows consumed from the build side.                                                        |
 | build_mem_used          | Peak tracked memory used by the build side, in bytes.                                                     |

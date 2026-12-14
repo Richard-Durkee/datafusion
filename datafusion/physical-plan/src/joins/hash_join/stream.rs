@@ -38,6 +38,7 @@ use crate::joins::probe_completion::{Completion, ProbeSideSummary};
 use crate::joins::utils::{
     JoinKeyComparator, OnceFut, equal_rows_arr_with_normalized_left, matchable_join_keys,
 };
+use crate::metrics::Time;
 use crate::stream::EmptyRecordBatchStream;
 use crate::{
     RecordBatchStream, SendableRecordBatchStream, handle_state,
@@ -60,6 +61,7 @@ use datafusion_common::{
 use datafusion_physical_expr::PhysicalExprRef;
 
 use datafusion_common::hash_utils::RandomState;
+use datafusion_common::instant::Instant;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::{Stream, StreamExt, ready};
 
@@ -412,6 +414,10 @@ pub(super) struct HashJoinStream {
     random_state: RandomState,
     /// Metrics
     join_metrics: BuildProbeJoinMetrics,
+    /// Wall time from the first poll until the probe side can be fetched
+    build_wait_time: Time,
+    /// When this stream was first polled, while it still waits for the build side
+    build_wait_start: Option<Instant>,
     /// Information of index and left / right placement of columns
     column_indices: Vec<ColumnIndex>,
     /// Defines the null equality for the join.
@@ -587,6 +593,7 @@ impl HashJoinStream {
         right: SendableRecordBatchStream,
         random_state: RandomState,
         join_metrics: BuildProbeJoinMetrics,
+        build_wait_time: Time,
         column_indices: Vec<ColumnIndex>,
         null_equality: NullEquality,
         state: HashJoinStreamState,
@@ -611,6 +618,8 @@ impl HashJoinStream {
             right,
             random_state,
             join_metrics,
+            build_wait_time,
+            build_wait_start: None,
             column_indices,
             null_equality,
             state,
@@ -698,6 +707,15 @@ impl HashJoinStream {
         HashJoinStreamState::WaitPartitionBoundsReport
     }
 
+    /// Records the wall time since the first poll as `build_wait_time`.
+    /// Call it once the build side, and any dynamic filter coordination, is
+    /// ready.
+    fn finish_build_wait(&mut self) {
+        if let Some(start) = self.build_wait_start.take() {
+            self.build_wait_time.add_elapsed(start);
+        }
+    }
+
     /// Separate implementation function that unpins the [`HashJoinStream`] so
     /// that partial borrows work correctly
     fn poll_next_impl(
@@ -762,6 +780,7 @@ impl HashJoinStream {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<StatefulStreamResult<Option<RecordBatch>>>> {
         ready!(self.build_report.poll_delivery(cx))?;
+        self.finish_build_wait();
         let build_side = self.build_side.try_as_ready()?;
         self.state =
             Self::state_after_build_ready(self.join_type, build_side.left_data.as_ref());
@@ -775,6 +794,7 @@ impl HashJoinStream {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<StatefulStreamResult<Option<RecordBatch>>>> {
+        self.build_wait_start.get_or_insert_with(Instant::now);
         let build_timer = self.join_metrics.build_time.timer();
         // build hash table from left (build) side, if not yet done
         let left_data = ready!(
@@ -790,6 +810,9 @@ impl HashJoinStream {
         // The probe_side_has_null flag will be set there if any probe batch contains NULL.
 
         self.state = self.transition_after_build_collected(&left_data);
+        if !matches!(self.state, HashJoinStreamState::WaitPartitionBoundsReport) {
+            self.finish_build_wait();
+        }
 
         self.build_side = BuildSide::Ready(BuildSideReadyState { left_data });
         Poll::Ready(Ok(StatefulStreamResult::Continue))

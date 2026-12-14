@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use arrow::array::{BooleanBufferBuilder, UInt64Array};
 use arrow::buffer::BooleanBuffer;
+use datafusion_common::instant::Instant;
 use datafusion_common::{Result, internal_err};
 use futures::future::poll_fn;
 use parking_lot::Mutex;
@@ -22,6 +23,7 @@ use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
 };
 use crate::joins::utils::{BuildProbeJoinMetrics, OnceFut};
+use crate::metrics::Time;
 
 /// Left-side data and mutable bookkeeping for one regular join execution.
 /// Shares immutable [`JoinBuildData`] and coordinates unmatched build rows for
@@ -98,6 +100,8 @@ pub(super) struct HashJoinBuild {
     left_fut: OnceFut<RegularJoinLeftData>,
 
     metrics: BuildProbeJoinMetrics,
+    /// Wall time from the first call of [`Self::prepare`] until it returns.
+    build_wait_time: Time,
 }
 
 impl HashJoinBuild {
@@ -107,6 +111,7 @@ impl HashJoinBuild {
         left_fut: OnceFut<RegularJoinLeftData>,
         build_accumulator: Option<Arc<SharedBuildAccumulator>>,
         metrics: BuildProbeJoinMetrics,
+        build_wait_time: Time,
     ) -> Self {
         Self {
             partition,
@@ -114,6 +119,7 @@ impl HashJoinBuild {
             build_accumulator,
             left_fut,
             metrics,
+            build_wait_time,
         }
     }
 
@@ -131,7 +137,11 @@ impl HashJoinBuild {
     /// - partition1~k: call `prepare()` for synchronization, wait for partition 0 to finish
     ///   and reuse the shared build-side data
     /// ```
+    ///
+    /// The wall time from the first poll until the build data and any dynamic
+    /// filter coordination are ready is recorded as `build_wait_time`.
     pub(super) async fn prepare(mut self) -> Result<Arc<RegularJoinLeftData>> {
+        let wait_start = Instant::now();
         let build = poll_fn(|cx| {
             // Count active polling time, excluding time suspended on input.
             let _timer = self.metrics.build_time.timer();
@@ -173,6 +183,7 @@ impl HashJoinBuild {
             // Handle coordination for the dynamic filter.
             accumulator.report_build_data(report).await?;
         }
+        self.build_wait_time.add_elapsed(wait_start);
         Ok(build)
     }
 }
