@@ -5,6 +5,7 @@
 //! Implementation of physical plan display. See
 //! [`crate::displayable`] for examples of how to format
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::Formatter;
@@ -20,7 +21,7 @@ use datafusion_expr::display_schema;
 use datafusion_physical_expr::LexOrdering;
 
 use crate::ExecutionPlanProperties;
-use crate::metrics::{MetricCategory, MetricType, MetricValue, MetricsSet};
+use crate::metrics::{Metric, MetricCategory, MetricType, MetricValue, MetricsSet, Time};
 use crate::render_tree::RenderTree;
 
 use crate::operator_statistics::StatisticsRegistry;
@@ -127,6 +128,8 @@ pub struct DisplayableExecutionPlan<'a> {
     /// Optional filter by metric names. Only metric names in this list
     /// will be rendered.
     metric_names: Option<Vec<String>>,
+    /// See [`Self::set_show_finish_times`]
+    show_finish_times: bool,
     // (TreeRender) Maximum total width of the rendered tree
     tree_maximum_render_width: usize,
     /// Optional summary totals (currently only used by `pgjson`) — the total
@@ -181,6 +184,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: Self::default_metric_types(),
             metric_categories: None,
             metric_names: None,
+            show_finish_times: false,
             tree_maximum_render_width: 240,
             summary: None,
         }
@@ -251,6 +255,34 @@ impl<'a> DisplayableExecutionPlan<'a> {
         self
     }
 
+    /// Enable display of when each operator finished
+    ///
+    /// If true, [`Self::indent`] and [`Self::one_line`] append two metrics,
+    /// derived from the per-partition `start_timestamp` and `end_timestamp`
+    /// metrics, to the aggregated metrics of each operator:
+    ///
+    /// * `finished_at`: when the operator's last partition finished,
+    ///   measured from the earliest start of any operator in the displayed
+    ///   plan (for [`Self::one_line`], the node and its inputs). All
+    ///   operators share this origin, so the values can be
+    ///   compared down the plan. It is not the operator's own duration:
+    ///   streams are created up front, so most operators start near the
+    ///   origin.
+    /// * `end_spread`: from when the operator's first partition finished to
+    ///   when its last partition finished. Only shown when two or more
+    ///   partitions finished. A large value points to a straggling partition.
+    ///
+    /// Both are shown whatever [`Self::set_metric_types`] says, and are
+    /// [`MetricCategory::Timing`] metrics for [`Self::set_metric_categories`].
+    /// Full (verbose) metrics don't show them. With `LIMIT` or other early
+    /// termination, a partition running in a spawned task may not have
+    /// recorded its end yet when the plan is displayed, so an operator can
+    /// lack them.
+    pub fn set_show_finish_times(mut self, show_finish_times: bool) -> Self {
+        self.show_finish_times = show_finish_times;
+        self
+    }
+
     /// Set the maximum render width for the tree format
     pub fn set_tree_maximum_render_width(mut self, width: usize) -> Self {
         self.tree_maximum_render_width = width;
@@ -299,6 +331,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: Vec<MetricType>,
             metric_categories: Option<Vec<MetricCategory>>,
             metric_names: Option<Vec<String>>,
+            show_finish_times: bool,
         }
         impl fmt::Display for Wrapper<'_> {
             fn fmt(&self, f: &mut Formatter) -> fmt::Result {
@@ -314,6 +347,10 @@ impl<'a> DisplayableExecutionPlan<'a> {
                     metric_types: &self.metric_types,
                     metric_categories: self.metric_categories.as_deref(),
                     metric_names: self.metric_names.as_deref(),
+                    finish_origin: self
+                        .show_finish_times
+                        .then(|| earliest_start(self.plan))
+                        .flatten(),
                 };
                 accept(self.plan, &mut visitor)
             }
@@ -329,6 +366,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: self.metric_types.clone(),
             metric_categories: self.metric_categories.clone(),
             metric_names: self.metric_names.clone(),
+            show_finish_times: self.show_finish_times,
         }
     }
 
@@ -497,6 +535,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: Vec<MetricType>,
             metric_categories: Option<Vec<MetricCategory>>,
             metric_names: Option<Vec<String>>,
+            show_finish_times: bool,
         }
 
         impl fmt::Display for Wrapper<'_> {
@@ -513,6 +552,10 @@ impl<'a> DisplayableExecutionPlan<'a> {
                     metric_types: &self.metric_types,
                     metric_categories: self.metric_categories.as_deref(),
                     metric_names: self.metric_names.as_deref(),
+                    finish_origin: self
+                        .show_finish_times
+                        .then(|| earliest_start(self.plan))
+                        .flatten(),
                 };
                 visitor.pre_visit(self.plan)?;
                 Ok(())
@@ -528,6 +571,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             metric_types: self.metric_types.clone(),
             metric_categories: self.metric_categories.clone(),
             metric_names: self.metric_names.clone(),
+            show_finish_times: self.show_finish_times,
         }
     }
 }
@@ -569,6 +613,81 @@ fn omit_idle_bloom_filter_pruning_metric(metrics: &MetricsSet) -> MetricsSet {
     filtered
 }
 
+/// Returns the `timestamp_nanos_opt` of a [`Timestamp`] metric value
+///
+/// [`Timestamp`]: crate::metrics::Timestamp
+fn timestamp_nanos(value: &MetricValue) -> Option<i64> {
+    match value {
+        MetricValue::StartTimestamp(ts) | MetricValue::EndTimestamp(ts) => {
+            ts.value().and_then(|t| t.timestamp_nanos_opt())
+        }
+        _ => None,
+    }
+}
+
+/// Returns the earliest `start_timestamp` of any operator in `plan`, in
+/// nanoseconds since the epoch: the origin of `finished_at`.
+fn earliest_start(plan: &dyn ExecutionPlan) -> Option<i64> {
+    let own = plan.metrics().and_then(|metrics| {
+        metrics
+            .iter()
+            .filter(|m| matches!(m.value(), MetricValue::StartTimestamp(_)))
+            .filter_map(|m| timestamp_nanos(m.value()))
+            .min()
+    });
+    plan.children()
+        .into_iter()
+        .filter_map(|child| earliest_start(child.as_ref()))
+        .chain(own)
+        .min()
+}
+
+/// Derives `finished_at` (relative to `origin`) and `end_spread` from the
+/// per-partition `end_timestamp` metrics of one operator.
+///
+/// A partition ends when its stream finishes or is dropped. Returns nothing
+/// when no partition finished, and `end_spread` only when two or more
+/// partitions finished. See
+/// [`DisplayableExecutionPlan::set_show_finish_times`].
+fn finish_time_metrics(metrics: &MetricsSet, origin: i64) -> Vec<Arc<Metric>> {
+    // Latest end per partition: an operator may register several end
+    // timestamps for one partition
+    let mut ends: HashMap<Option<usize>, i64> = HashMap::new();
+    for metric in metrics.iter() {
+        if let (MetricValue::EndTimestamp(_), Some(t)) =
+            (metric.value(), timestamp_nanos(metric.value()))
+        {
+            let end = ends.entry(metric.partition()).or_insert(t);
+            *end = (*end).max(t);
+        }
+    }
+    let (Some(&first_end), Some(&last_end)) = (ends.values().min(), ends.values().max())
+    else {
+        return vec![];
+    };
+
+    let time_metric = |name: &'static str, from: i64, to: i64| {
+        let time = Time::new();
+        time.add_duration(Duration::from_nanos(to.saturating_sub(from).max(0) as u64));
+        Arc::new(
+            Metric::new(
+                MetricValue::Time {
+                    name: Cow::Borrowed(name),
+                    time,
+                },
+                None,
+            )
+            .with_category(MetricCategory::Timing),
+        )
+    };
+
+    let mut result = vec![time_metric("finished_at", origin, last_end)];
+    if ends.len() > 1 {
+        result.push(time_metric("end_spread", first_end, last_end));
+    }
+    result
+}
+
 /// Formats plans with a single line per node.
 ///
 /// # Example
@@ -600,6 +719,9 @@ struct IndentVisitor<'a, 'b> {
     metric_categories: Option<&'a [MetricCategory]>,
     /// Optional filter by metric name.
     metric_names: Option<&'a [String]>,
+    /// Origin of `finished_at`, if aggregated metrics should include
+    /// `finished_at` and `end_spread`
+    finish_origin: Option<i64>,
 }
 
 impl ExecutionPlanVisitor for IndentVisitor<'_, '_> {
@@ -611,12 +733,19 @@ impl ExecutionPlanVisitor for IndentVisitor<'_, '_> {
             ShowMetrics::None => {}
             ShowMetrics::Aggregated => {
                 if let Some(metrics) = plan.metrics() {
+                    let finish_times = self
+                        .finish_origin
+                        .map(|origin| finish_time_metrics(&metrics, origin))
+                        .unwrap_or_default();
                     let metrics = metrics
                         .filter_by_metric_types(self.metric_types)
                         .aggregate_by_name();
                     let mut metrics = omit_idle_bloom_filter_pruning_metric(&metrics)
                         .sorted_for_display()
                         .timestamps_removed();
+                    for metric in finish_times {
+                        metrics.push(metric);
+                    }
                     if let Some(cats) = self.metric_categories {
                         metrics = metrics.filter_by_categories(cats);
                     }
@@ -1624,6 +1753,76 @@ mod tests {
     use super::{DisplayableExecutionPlan, TreeRenderVisitor};
 
     #[test]
+    fn test_finish_time_metrics() {
+        use arrow::datatypes::Schema;
+        use arrow::temporal_conversions::timestamp_ms_to_datetime;
+
+        use crate::empty::EmptyExec;
+        use crate::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricType};
+
+        use self::pgjson::WithMetrics;
+
+        let at = |millis| timestamp_ms_to_datetime(millis).unwrap().and_utc();
+        let record =
+            |metrics: &ExecutionPlanMetricsSet, partition, start, end: Option<i64>| {
+                MetricBuilder::new(metrics)
+                    .start_timestamp(partition)
+                    .set(at(start));
+                let end_timestamp = MetricBuilder::new(metrics).end_timestamp(partition);
+                if let Some(end) = end {
+                    end_timestamp.set(at(end));
+                }
+            };
+
+        // The child starts first, at 1.000s, and is the origin of both
+        let child = ExecutionPlanMetricsSet::new();
+        record(&child, 0, 1_000, Some(1_200));
+        // partition 0 runs from 1.100s to 1.300s, partition 1 from 1.110s to
+        // 1.800s, and partition 2 starts at 1.120s but never finishes. A
+        // second end for partition 0 at 1.350s becomes its end.
+        let parent = ExecutionPlanMetricsSet::new();
+        record(&parent, 0, 1_100, Some(1_300));
+        record(&parent, 1, 1_110, Some(1_800));
+        record(&parent, 2, 1_120, None);
+        MetricBuilder::new(&parent).end_timestamp(0).set(at(1_350));
+        // Never finished: no finish times
+        let unfinished = ExecutionPlanMetricsSet::new();
+        record(&unfinished, 0, 1_050, None);
+
+        let plan = WithMetrics {
+            inner: Arc::new(WithMetrics {
+                inner: Arc::new(WithMetrics {
+                    inner: Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
+                    metrics: child.clone_inner(),
+                }),
+                metrics: unfinished.clone_inner(),
+            }),
+            metrics: parent.clone_inner(),
+        };
+        let display = DisplayableExecutionPlan::with_metrics(&plan)
+            .set_metric_types(vec![MetricType::Summary]);
+
+        assert_eq!(
+            display
+                .clone()
+                .set_show_finish_times(true)
+                .indent(false)
+                .to_string(),
+            "WithMetrics, metrics=[finished_at=800.00ms, end_spread=450.00ms]\n  \
+             WithMetrics, metrics=[]\n    \
+             WithMetrics, metrics=[finished_at=200.00ms]\n      \
+             EmptyExec, metrics=[]\n"
+        );
+        assert_eq!(
+            display.indent(false).to_string(),
+            "WithMetrics, metrics=[]\n  \
+             WithMetrics, metrics=[]\n    \
+             WithMetrics, metrics=[]\n      \
+             EmptyExec, metrics=[]\n"
+        );
+    }
+
+    #[test]
     fn test_tree_renderer_splits_multibyte_characters() {
         let source = "weather_code_emoji🌤weather_code_text🌧conditions";
         let mut lines = Vec::new();
@@ -1845,9 +2044,9 @@ mod tests {
         /// Wraps a plan with a hand-crafted metric set so display behavior can
         /// be tested without executing the plan.
         #[derive(Debug)]
-        struct WithMetrics {
-            inner: Arc<dyn ExecutionPlan>,
-            metrics: MetricsSet,
+        pub(super) struct WithMetrics {
+            pub(super) inner: Arc<dyn ExecutionPlan>,
+            pub(super) metrics: MetricsSet,
         }
 
         impl crate::DisplayAs for WithMetrics {

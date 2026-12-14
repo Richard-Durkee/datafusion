@@ -2005,6 +2005,18 @@ config_namespace! {
         /// Use "none" to show plan structure only, or "all" (default) to show everything.
         /// Metrics without a declared category are treated as "uncategorized".
         pub analyze_categories: ExplainAnalyzeCategories, default = ExplainAnalyzeCategories::All
+
+        /// (format=indent only) When set to true, "EXPLAIN ANALYZE" also prints
+        /// `finished_at` and `end_spread` for each operator. `finished_at` is when
+        /// the operator's last partition finished, measured from the earliest
+        /// start of any operator in the plan. It is not the operator's own
+        /// duration. `end_spread` is the time from the operator's first partition
+        /// finishing to its last one finishing, so a large value points to a
+        /// straggling partition. Both show at every analyze_level and are "timing"
+        /// metrics for analyze_categories. VERBOSE's full metrics don't show them.
+        /// With LIMIT or other early termination, operators running in spawned
+        /// tasks may not have recorded an end yet and then lack them.
+        pub analyze_finish_times: bool, default = false
     }
 }
 

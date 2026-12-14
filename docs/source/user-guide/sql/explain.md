@@ -239,6 +239,26 @@ By default `EXPLAIN ANALYZE` shows the aggregated metrics from all partitions fo
 
 You can also set `datafusion.explain.analyze_level` from the [configuration value] to control the detail level for the metrics displayed.
 
+`elapsed_compute` is summed over all partitions, so it can be larger than the
+query's wall-clock time. To see when each operator finished, set
+`datafusion.explain.analyze_finish_times` to `true`. With the default `indent`
+format, each operator then also shows:
+
+- `finished_at`: when the operator's last partition finished, measured from the
+  earliest start of any operator in the plan. Every operator uses the same
+  origin, so you can compare the values down the plan. It is not the operator's
+  own duration: DataFusion creates most streams when the query starts.
+- `end_spread`: the time from the operator's first partition finishing to its
+  last partition finishing. A large value points to a straggling partition.
+  It is only shown when two or more partitions finished.
+
+Both are shown at every `analyze_level` and are `timing` metrics for
+`analyze_categories`. `EXPLAIN ANALYZE VERBOSE` shows them in "Plan with
+Metrics" but not in "Plan with Full Metrics", which has the raw per-partition
+`end_timestamp` instead (and `start_timestamp` at the `dev` level). With `LIMIT` or
+other early termination, an operator that runs in a spawned task may not have
+recorded its end yet, and then lacks these metrics.
+
 ### `pgjson` format with `ANALYZE`
 
 `EXPLAIN ANALYZE` can also emit the physical plan and its live execution

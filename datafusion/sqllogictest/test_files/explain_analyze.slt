@@ -687,6 +687,45 @@ explain analyze format pgjson select 1;
 statement ok
 reset datafusion.explain.show_statistics;
 
+# ---- analyze_finish_times shows finished_at and end_spread ----
+
+# Off by default (see information_schema.slt). That the plan then has no
+# finish times is checked by `display::tests::test_finish_time_metrics`
+# instead: an `<slt:ignore>` after a timing value would also match an appended
+# `finished_at`.
+
+statement ok
+set datafusion.explain.analyze_categories = 'timing';
+
+statement ok
+set datafusion.explain.analyze_level = summary;
+
+statement ok
+set datafusion.explain.analyze_finish_times = true;
+
+# Every operator that finished shows finished_at, and operators where two or
+# more partitions finished also show end_spread. Both show at the summary level.
+query TT
+EXPLAIN ANALYZE SELECT v % 3, count(*) FROM generate_series(1, 1000) AS t(v) GROUP BY 1;
+----
+Plan with Metrics
+01)ProjectionExec: expr=[t.v % Int64(3)@0 as t.v % Int64(3), count(Int64(1))@1 as count(*)], metrics=[elapsed_compute=<slt:ignore>, finished_at=<slt:ignore>, end_spread=<slt:ignore>]
+02)--AggregateExec: mode=FinalPartitioned, gby=[t.v % Int64(3)@0 as t.v % Int64(3)], aggr=[count(Int64(1))], metrics=[elapsed_compute=<slt:ignore>, finished_at=<slt:ignore>, end_spread=<slt:ignore>]
+03)----RepartitionExec: partitioning=Hash([t.v % Int64(3)@0], 4), input_partitions=4, metrics=[elapsed_compute=<slt:ignore>, finished_at=<slt:ignore>, end_spread=<slt:ignore>]
+04)------AggregateExec: mode=Partial, gby=[v@0 % 3 as t.v % Int64(3)], aggr=[count(Int64(1))], metrics=[elapsed_compute=<slt:ignore>, finished_at=<slt:ignore>, end_spread=<slt:ignore>]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true, metrics=[elapsed_compute=<slt:ignore>, finished_at=<slt:ignore>, end_spread=<slt:ignore>]
+06)----------ProjectionExec: expr=[value@0 as v], metrics=[elapsed_compute=<slt:ignore>, finished_at=<slt:ignore>]
+07)------------LazyMemoryExec: partitions=1, batch_generators=[generate_series: start=1, end=1000, batch_size=8192], metrics=[elapsed_compute=<slt:ignore>, finished_at=<slt:ignore>]
+
+statement ok
+reset datafusion.explain.analyze_finish_times;
+
+statement ok
+reset datafusion.explain.analyze_categories;
+
+statement ok
+reset datafusion.explain.analyze_level;
+
 # --- Teardown ---
 
 statement ok

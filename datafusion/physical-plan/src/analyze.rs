@@ -292,6 +292,11 @@ impl ExecutionPlan for AnalyzeExec {
         let captured_schema = Arc::clone(&self.schema);
         let verbose = self.verbose;
         let show_statistics = self.show_statistics;
+        let show_finish_times = context
+            .session_config()
+            .options()
+            .explain
+            .analyze_finish_times;
         let metric_types = self.metric_types.clone();
         let metric_categories = self.metric_categories.clone();
         let format = self.format.clone();
@@ -312,6 +317,7 @@ impl ExecutionPlan for AnalyzeExec {
             create_output_batch(
                 verbose,
                 show_statistics,
+                show_finish_times,
                 total_rows,
                 duration,
                 &captured_input,
@@ -495,6 +501,7 @@ impl AnalyzeExec {
 fn create_output_batch(
     verbose: bool,
     show_statistics: bool,
+    show_finish_times: bool,
     total_rows: usize,
     duration: std::time::Duration,
     input: &Arc<dyn ExecutionPlan>,
@@ -514,6 +521,7 @@ fn create_output_batch(
             let annotated_plan = DisplayableExecutionPlan::with_metrics(input.as_ref())
                 .set_metric_types(metric_types.to_vec())
                 .set_metric_categories(metric_categories.map(|c| c.to_vec()))
+                .set_show_finish_times(show_finish_times)
                 .set_show_statistics(show_statistics)
                 .set_statistics_registry(statistics_registry.clone())
                 .indent(verbose)
