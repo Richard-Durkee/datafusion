@@ -14,7 +14,8 @@ use crate::aggregates::order::GroupClustering;
 use crate::common::project_plan_to_schema;
 use crate::execution_plan::{Boundedness, EmissionType, reset_plan_states};
 use crate::metrics::{
-    BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
+    MetricType, MetricsSet, RecordOutput,
 };
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
@@ -208,14 +209,14 @@ impl ExecutionPlan for RecursiveQueryExec {
         }
 
         let static_stream = self.static_term.execute(partition, Arc::clone(&context))?;
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let metrics = RecursiveQueryMetrics::new(&self.metrics, partition);
         Ok(Box::pin(RecursiveQueryStream::new(
             context,
             Arc::clone(&self.work_table),
             Arc::clone(&self.recursive_term),
             static_stream,
             self.is_distinct,
-            baseline_metrics,
+            metrics,
         )?))
     }
 
@@ -242,6 +243,26 @@ impl DisplayAs for RecursiveQueryExec {
                 // TODO: collect info
                 write!(f, "")
             }
+        }
+    }
+}
+
+/// Metrics for [`RecursiveQueryExec`]
+struct RecursiveQueryMetrics {
+    baseline: BaselineMetrics,
+    /// Number of times the recursive term was executed. This includes the
+    /// final execution that produced no new rows and ended the recursion.
+    iterations: Count,
+}
+
+impl RecursiveQueryMetrics {
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        Self {
+            baseline: BaselineMetrics::new(metrics, partition),
+            iterations: MetricBuilder::new(metrics)
+                .with_type(MetricType::Summary)
+                .with_category(MetricCategory::Rows)
+                .counter("iterations", partition),
         }
     }
 }
@@ -286,7 +307,7 @@ struct RecursiveQueryStream {
     /// If the distinct flag is set, then we use this hash table to remove duplicates from result and work tables
     distinct_deduplicator: Option<DistinctDeduplicator>,
     /// Metrics.
-    baseline_metrics: BaselineMetrics,
+    metrics: RecursiveQueryMetrics,
 }
 
 impl RecursiveQueryStream {
@@ -297,7 +318,7 @@ impl RecursiveQueryStream {
         recursive_term: Arc<dyn ExecutionPlan>,
         static_stream: SendableRecordBatchStream,
         is_distinct: bool,
-        baseline_metrics: BaselineMetrics,
+        metrics: RecursiveQueryMetrics,
     ) -> Result<Self> {
         let schema = static_stream.schema();
         let reservation =
@@ -315,7 +336,7 @@ impl RecursiveQueryStream {
             buffer: vec![],
             reservation,
             distinct_deduplicator,
-            baseline_metrics,
+            metrics,
         })
     }
 
@@ -325,7 +346,7 @@ impl RecursiveQueryStream {
         mut self: std::pin::Pin<&mut Self>,
         mut batch: RecordBatch,
     ) -> Poll<Option<Result<RecordBatch>>> {
-        let baseline_metrics = self.baseline_metrics.clone();
+        let baseline_metrics = self.metrics.baseline.clone();
 
         if let Some(deduplicator) = &mut self.distinct_deduplicator {
             let _timer_guard = baseline_metrics.elapsed_compute().timer();
@@ -367,9 +388,15 @@ impl RecursiveQueryStream {
         // Downstream plans should not expect any partitioning.
         let partition = 0;
 
+        // Rebuilding and re-executing the recursive term is the per-iteration
+        // setup cost of this operator, so it counts towards elapsed_compute.
+        let elapsed_compute = self.metrics.baseline.elapsed_compute().clone();
+        let timer = elapsed_compute.timer();
         let recursive_plan = reset_plan_states(Arc::clone(&self.recursive_term))?;
         self.recursive_stream =
             Some(recursive_plan.execute(partition, Arc::clone(&self.task_context))?);
+        timer.done();
+        self.metrics.iterations.add(1);
         self.poll_next(cx)
     }
 }

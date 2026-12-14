@@ -1921,6 +1921,41 @@ SELECT n, m FROM w;
 statement ok
 DROP TABLE dynamic_filter_recursive;
 
+# RecursiveQueryExec reports how many times it executed the recursive term.
+# Counting to 10 runs it 10 times: 9 iterations add a row, and the last one
+# produces no rows and ends the recursion.
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+SET datafusion.explain.analyze_categories = 'rows';
+
+query TT
+EXPLAIN ANALYZE
+WITH RECURSIVE t(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT n + 1 FROM t WHERE n < 10
+)
+SELECT count(*) FROM t;
+----
+Plan with Metrics
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)], metrics=[output_rows=1, output_batches=1]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))], metrics=[output_rows=1, output_batches=1]
+03)----ProjectionExec: expr=[], metrics=[output_rows=10, output_batches=10]
+04)------RecursiveQueryExec: name=t, is_distinct=false, metrics=[output_rows=10, output_batches=10, iterations=10]
+05)--------ProjectionExec: expr=[CAST(1 AS Int64;N) as n], metrics=[output_rows=1, output_batches=1]
+06)----------PlaceholderRowExec, metrics=[]
+07)--------ProjectionExec: expr=[n@0 + 1 as n], metrics=[]
+08)----------FilterExec: n@0 < 10, metrics=[]
+09)------------WorkTableExec: name=t, metrics=[]
+
+statement ok
+RESET datafusion.explain.analyze_categories;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
 # Hash join dynamic filters must remain shared with the probe scan across
 # recursive iterations (#26641). Each iteration looks up a different key; the
 # EXPLAIN ANALYZE below checks that the filter is reset and republished, so the
@@ -1973,7 +2008,7 @@ SELECT * FROM w ORDER BY n;
 ----
 Plan with Metrics
 01)SortExec: expr=[n@0 ASC NULLS LAST], preserve_partitioning=[false], metrics=[output_rows=5, output_batches=1, spill_count=0, spilled_rows=0]
-02)--RecursiveQueryExec: name=w, is_distinct=false, metrics=[output_rows=5, output_batches=5]
+02)--RecursiveQueryExec: name=w, is_distinct=false, metrics=[output_rows=5, output_batches=5, iterations=5]
 03)----ProjectionExec: expr=[1 as n], metrics=[output_rows=1, output_batches=1]
 04)------PlaceholderRowExec, metrics=[]
 05)----ProjectionExec: expr=[k@0 as n], metrics=[]
@@ -2053,7 +2088,7 @@ SELECT * FROM w ORDER BY n;
 ----
 Plan with Metrics
 01)SortExec: expr=[n@0 ASC NULLS LAST], preserve_partitioning=[false], metrics=[output_rows=4, output_batches=1, spill_count=0, spilled_rows=0]
-02)--RecursiveQueryExec: name=w, is_distinct=false, metrics=[output_rows=4, output_batches=4]
+02)--RecursiveQueryExec: name=w, is_distinct=false, metrics=[output_rows=4, output_batches=4, iterations=4]
 03)----ProjectionExec: expr=[CAST(1 AS Int64;N) as n], metrics=[output_rows=1, output_batches=1]
 04)------PlaceholderRowExec, metrics=[]
 05)----ProjectionExec: expr=[n@0 + k@1 as n], metrics=[]
