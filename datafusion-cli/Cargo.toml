@@ -26,6 +26,7 @@ arrow = { workspace = true }
 async-trait = { workspace = true }
 aws-config = "1.8.18"
 aws-credential-types = "1.2.13"
+bytes = { workspace = true }
 chrono = { workspace = true }
 clap = { version = "4.5.60", features = ["cargo", "derive"] }
 datafusion = { workspace = true, features = [

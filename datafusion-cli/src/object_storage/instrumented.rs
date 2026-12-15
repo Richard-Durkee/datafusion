@@ -4,7 +4,7 @@
 
 use std::{
     cmp, fmt,
-    ops::AddAssign,
+    ops::{AddAssign, Range},
     str::FromStr,
     sync::{
         Arc,
@@ -16,6 +16,7 @@ use std::{
 use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use arrow::util::pretty::pretty_format_batches;
 use async_trait::async_trait;
+use bytes::Bytes;
 use chrono::Utc;
 use datafusion::{
     common::{HashMap, instant::Instant},
@@ -28,8 +29,9 @@ use futures::stream::{BoxStream, Stream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{
     CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, Result, path::Path,
+    OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta, ObjectStore, ObjectStoreExt,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, coalesce_ranges,
+    path::Path,
 };
 use parking_lot::{Mutex, RwLock};
 use url::Url;
@@ -403,6 +405,26 @@ impl ObjectStore for InstrumentedObjectStore {
         }
 
         self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        if self.enabled() {
+            // Same as the trait default: issue the coalesced reads through our own
+            // `get_opts`, so each request is recorded. Forwarding would hide the
+            // requests of stores that use the default, such as S3, from the profile.
+            return coalesce_ranges(
+                ranges,
+                |range| self.get_range(location, range),
+                OBJECT_STORE_COALESCE_DEFAULT,
+            )
+            .await;
+        }
+
+        self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
@@ -1177,6 +1199,113 @@ mod tests {
             request.extra_display.unwrap(),
             format!("copy_to: {copy_to}")
         );
+    }
+
+    /// An in-memory store that counts calls to its own `get_ranges`
+    #[derive(Debug, Default)]
+    struct GetRangesCountingStore {
+        inner: object_store::memory::InMemory,
+        get_ranges_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl fmt::Display for GetRangesCountingStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "GetRangesCountingStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for GetRangesCountingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> Result<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[Range<u64>],
+        ) -> Result<Vec<Bytes>> {
+            self.get_ranges_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn instrumented_store_get_ranges() {
+        let store = Arc::new(GetRangesCountingStore::default());
+        let mode = AtomicU8::new(InstrumentedObjectStoreMode::default() as u8);
+        let instrumented = InstrumentedObjectStore::new(Arc::clone(&store) as _, mode);
+        let path = Path::from("test/data");
+        instrumented
+            .put(&path, PutPayload::from_static(b"test_data"))
+            .await
+            .unwrap();
+        let ranges = [0..4, 5..9];
+
+        // The inner store's own `get_ranges` is used even when profiling is disabled
+        let got = instrumented.get_ranges(&path, &ranges).await.unwrap();
+        assert_eq!(got, vec![Bytes::from("test"), Bytes::from("data")]);
+        assert_eq!(store.get_ranges_calls.load(Ordering::Relaxed), 1);
+        assert!(instrumented.requests.lock().is_empty());
+
+        // With profiling enabled the reads go through `get_opts` so each one is recorded
+        instrumented.set_instrument_mode(InstrumentedObjectStoreMode::Trace);
+        let got = instrumented.get_ranges(&path, &ranges).await.unwrap();
+        assert_eq!(got, vec![Bytes::from("test"), Bytes::from("data")]);
+        assert_eq!(store.get_ranges_calls.load(Ordering::Relaxed), 1);
+
+        let mut requests = instrumented.take_requests();
+        assert_eq!(requests.len(), 1);
+        let request = requests.pop().unwrap();
+        assert_eq!(request.op, Operation::Get);
+        assert_eq!(request.path, path);
+        assert_eq!(request.size, Some(9));
+        assert_eq!(request.range, Some(GetRange::Bounded(0..9)));
     }
 
     #[tokio::test]
