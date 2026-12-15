@@ -403,9 +403,39 @@ ORDER BY time, name, account_balance
 10 Tim 290
 10 Tim 480
 
+# With batch size 2 (set above), the work table shrinks from 5 rows to 1 row.
+# Iterations with more than 2 rows run the recursive term with its round-robin
+# repartition, and the last ones run it without.
+query II
+WITH RECURSIVE t(n) AS (
+    SELECT value FROM range(1, 6)
+    UNION ALL
+    SELECT n + 1 FROM t WHERE n < 20
+)
+SELECT count(*), sum(n) FROM t
+----
+90 1030
+
 # reset batch size to default
 statement ok
 set datafusion.execution.batch_size = 8182;
+
+# The static term produces two batches of one row each. The work table always
+# fits in one batch, so all 301 iterations run the recursive term without the
+# round-robin repartition, the first one after merging the two batches.
+query TT
+EXPLAIN ANALYZE WITH RECURSIVE t(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT 2
+    UNION ALL
+    SELECT n + 2 FROM t WHERE n < 600
+)
+SELECT count(*) FROM t
+----
+<slt:ignore>
+07)------------RecursiveQueryExec: name=t, is_distinct=false, metrics=[<slt:ignore>single_partition_iterations=301<slt:ignore>
+<slt:ignore>
 
 # recursive CTE with recursive join works
 query ITI
@@ -1486,6 +1516,61 @@ physical_plan
 06)--------WorkTableExec: name=trans
 07)------RepartitionExec: partitioning=Hash([start@0], 4), input_partitions=1
 08)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/recursive_cte/closure.csv]]}, projection=[start, end], file_type=csv, has_header=true
+
+# A filter on the work table side puts a round-robin repartition under the hash
+# repartition of a partitioned join. Iterations whose work table fits in one batch
+# run without the round robin, so the hash repartition reads a single partition.
+query TT
+EXPLAIN WITH RECURSIVE trans AS (
+    SELECT * FROM closure
+    UNION
+    SELECT l.start, r.end
+    FROM trans as l, closure AS r
+    WHERE l.end = r.start AND l.start <> 2
+) SELECT * FROM trans
+----
+logical_plan
+01)SubqueryAlias: trans
+02)--RecursiveQuery: is_distinct=true
+03)----TableScan: closure projection=[start, end]
+04)----Projection: l.start, r.end
+05)------Inner Join: l.end = r.start
+06)--------SubqueryAlias: l
+07)----------Filter: trans.start != Int64(2)
+08)------------TableScan: trans projection=[start, end]
+09)--------SubqueryAlias: r
+10)----------TableScan: closure projection=[start, end]
+physical_plan
+01)RecursiveQueryExec: name=trans, is_distinct=true
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/recursive_cte/closure.csv]]}, projection=[start, end], file_type=csv, has_header=true
+03)--CoalescePartitionsExec
+04)----HashJoinExec: mode=Partitioned, join_type=Inner, on=[(end@1, start@0)], projection=[start@0, end@3]
+05)------RepartitionExec: partitioning=Hash([end@1], 4), input_partitions=4
+06)--------FilterExec: start@0 != 2
+07)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+08)------------WorkTableExec: name=trans
+09)------RepartitionExec: partitioning=Hash([start@0], 4), input_partitions=1
+10)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/recursive_cte/closure.csv]]}, projection=[start, end], file_type=csv, has_header=true
+
+query II
+WITH RECURSIVE trans AS (
+    SELECT * FROM closure
+    UNION
+    SELECT l.start, r.end
+    FROM trans as l, closure AS r
+    WHERE l.end = r.start AND l.start <> 2
+) SELECT * FROM trans ORDER BY start, end
+----
+1 1
+1 2
+1 3
+1 4
+2 3
+2 4
+4 1
+4 2
+4 3
+4 4
 
 # Regression test: recursive CTE column-name stability under ORDER BY + LIMIT.
 #

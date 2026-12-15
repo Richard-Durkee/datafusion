@@ -69,6 +69,11 @@ impl WorkTable {
             .ok_or_else(|| internal_datafusion_err!("Unexpected empty work table"))
     }
 
+    /// The name of the recursive query this work table belongs to.
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Update the results of a recursive query iteration to the work table.
     pub(super) fn update(&self, batches: ReservedBatches) {
         self.batches.lock().unwrap().replace(batches);
@@ -120,6 +125,11 @@ impl WorkTableExec {
             metrics: ExecutionPlanMetricsSet::new(),
             cache: Arc::new(cache),
         })
+    }
+
+    /// The work table this plan reads from.
+    pub(super) fn work_table(&self) -> &Arc<WorkTable> {
+        &self.work_table
     }
 
     /// Ref to name

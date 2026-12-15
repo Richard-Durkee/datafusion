@@ -8,20 +8,26 @@ use std::any::Any;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use super::work_table::{ReservedBatches, WorkTable};
+use super::work_table::{ReservedBatches, WorkTable, WorkTableExec};
 use crate::aggregates::group_values::{GroupValues, new_group_values};
 use crate::aggregates::order::GroupClustering;
+use crate::coalesce_partitions::CoalescePartitionsExec;
 use crate::common::project_plan_to_schema;
 use crate::execution_plan::{Boundedness, EmissionType, reset_plan_states};
+use crate::filter::FilterExec;
 use crate::metrics::{
-    BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+    RecordOutput,
 };
+use crate::projection::ProjectionExec;
+use crate::repartition::RepartitionExec;
+use crate::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     RecordBatchStream, ReplaceChildrenOptions, SendableRecordBatchStream,
 };
 use arrow::array::{BooleanArray, BooleanBuilder};
-use arrow::compute::filter_record_batch;
+use arrow::compute::{concat_batches, filter_record_batch};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::tree_node::TreeNodeRecursion;
@@ -35,6 +41,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 
 use futures::{Stream, StreamExt, ready};
+use log::debug;
 
 /// Recursive query execution plan.
 ///
@@ -208,14 +215,16 @@ impl ExecutionPlan for RecursiveQueryExec {
         }
 
         let static_stream = self.static_term.execute(partition, Arc::clone(&context))?;
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
+        let single_batch_recursive_term =
+            remove_work_table_round_robin(&self.recursive_term, &self.work_table);
         Ok(Box::pin(RecursiveQueryStream::new(
             context,
             Arc::clone(&self.work_table),
             Arc::clone(&self.recursive_term),
+            single_batch_recursive_term,
             static_stream,
             self.is_distinct,
-            baseline_metrics,
+            &self.metrics,
         )?))
     }
 
@@ -270,6 +279,10 @@ struct RecursiveQueryStream {
     work_table: Arc<WorkTable>,
     /// The dynamic part (recursive term) as is (without being executed)
     recursive_term: Arc<dyn ExecutionPlan>,
+    /// The recursive term without the round-robin repartitioning of the work
+    /// table, used for iterations whose work table fits in one batch. `None`
+    /// if the recursive term does not repartition the work table that way.
+    single_batch_recursive_term: Option<Arc<dyn ExecutionPlan>>,
     /// The static part (static term) as a stream. If the processing of this
     /// part is completed, then it will be None.
     static_stream: Option<SendableRecordBatchStream>,
@@ -287,6 +300,8 @@ struct RecursiveQueryStream {
     distinct_deduplicator: Option<DistinctDeduplicator>,
     /// Metrics.
     baseline_metrics: BaselineMetrics,
+    /// Number of iterations that ran `single_batch_recursive_term`.
+    single_partition_iterations: Count,
 }
 
 impl RecursiveQueryStream {
@@ -295,10 +310,15 @@ impl RecursiveQueryStream {
         task_context: Arc<TaskContext>,
         work_table: Arc<WorkTable>,
         recursive_term: Arc<dyn ExecutionPlan>,
+        single_batch_recursive_term: Option<Arc<dyn ExecutionPlan>>,
         static_stream: SendableRecordBatchStream,
         is_distinct: bool,
-        baseline_metrics: BaselineMetrics,
+        metrics: &ExecutionPlanMetricsSet,
     ) -> Result<Self> {
+        // The stream is always for partition 0
+        let baseline_metrics = BaselineMetrics::new(metrics, 0);
+        let single_partition_iterations =
+            MetricBuilder::new(metrics).counter("single_partition_iterations", 0);
         let schema = static_stream.schema();
         let reservation =
             MemoryConsumer::new("RecursiveQuery").register(task_context.memory_pool());
@@ -309,6 +329,7 @@ impl RecursiveQueryStream {
             task_context,
             work_table,
             recursive_term,
+            single_batch_recursive_term,
             static_stream: Some(static_stream),
             recursive_stream: None,
             schema,
@@ -316,6 +337,7 @@ impl RecursiveQueryStream {
             reservation,
             distinct_deduplicator,
             baseline_metrics,
+            single_partition_iterations,
         })
     }
 
@@ -356,6 +378,23 @@ impl RecursiveQueryStream {
             return Poll::Ready(None);
         }
 
+        // Round-robin repartitioning distributes whole batches, so it cannot
+        // spread a work table of one batch over several partitions. When the
+        // work table fits in one batch, merge it into one and run the
+        // recursive term without that repartition, rather than spawn a task
+        // per partition only to hand a few rows across threads.
+        let single_batch = self.single_batch_recursive_term.is_some()
+            && total_length <= self.task_context.session_config().batch_size();
+        if single_batch && self.buffer.len() > 1 {
+            let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
+            let _timer = elapsed_compute.timer();
+            let batch = concat_batches(&self.schema, &self.buffer)?;
+            // The merged batch replaces the buffered ones, so track it without
+            // failing even if rounding makes it slightly larger.
+            self.reservation.resize(batch.get_array_memory_size());
+            self.buffer = vec![batch];
+        }
+
         // Update the work table with the current buffer
         let reserved_batches = ReservedBatches::new(
             std::mem::take(&mut self.buffer),
@@ -367,11 +406,94 @@ impl RecursiveQueryStream {
         // Downstream plans should not expect any partitioning.
         let partition = 0;
 
-        let recursive_plan = reset_plan_states(Arc::clone(&self.recursive_term))?;
+        let recursive_term = match &self.single_batch_recursive_term {
+            Some(plan) if single_batch => {
+                self.single_partition_iterations.add(1);
+                plan
+            }
+            _ => &self.recursive_term,
+        };
+        let recursive_plan = reset_plan_states(Arc::clone(recursive_term))?;
         self.recursive_stream =
             Some(recursive_plan.execute(partition, Arc::clone(&self.task_context))?);
         self.poll_next(cx)
     }
+}
+
+/// Returns `plan` without the round-robin [`RepartitionExec`] that reads
+/// `work_table` directly, or `None` if it has none or keeps it.
+///
+/// `EnforceDistribution` adds such a repartition to parallelize the operators
+/// above the work table, since its size is unknown at planning time. It is
+/// only removed when every operator between it and the next exchange above is
+/// a filter or a projection: those cannot produce more rows than the work
+/// table holds, so a work table that fits in one batch leaves them little
+/// work. Any other operator, such as a join whose probe side is the work
+/// table, may produce far more rows and keeps its parallelism. Work tables of
+/// nested recursive queries are left alone, since their size is not the one
+/// checked before each iteration.
+fn remove_work_table_round_robin(
+    plan: &Arc<dyn ExecutionPlan>,
+    work_table: &Arc<WorkTable>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    match strip_work_table_round_robin(plan, work_table) {
+        Ok(Some((plan, _))) => Some(plan),
+        Ok(None) => None,
+        // The removal is only an optimization: if an operator rejects its new
+        // child, keep executing the recursive term as planned.
+        Err(e) => {
+            debug!(
+                "Running every iteration of recursive query '{}' with the planned \
+                 recursive term: {e}",
+                work_table.name()
+            );
+            None
+        }
+    }
+}
+
+/// Returns `plan` with the work table round robin removed, if it is removed
+/// in this subtree, and whether no exchange sits above the removal yet.
+fn strip_work_table_round_robin(
+    plan: &Arc<dyn ExecutionPlan>,
+    work_table: &Arc<WorkTable>,
+) -> Result<Option<(Arc<dyn ExecutionPlan>, bool)>> {
+    if let Some(repartition) = plan.downcast_ref::<RepartitionExec>()
+        && matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
+        && repartition
+            .input()
+            .downcast_ref::<WorkTableExec>()
+            .is_some_and(|exec| Arc::ptr_eq(exec.work_table(), work_table))
+    {
+        return Ok(Some((Arc::clone(repartition.input()), true)));
+    }
+
+    let is_exchange = plan.is::<RepartitionExec>()
+        || plan.is::<CoalescePartitionsExec>()
+        || plan.is::<SortPreservingMergeExec>();
+    let passes_rows_through = plan.is::<FilterExec>() || plan.is::<ProjectionExec>();
+
+    let children = plan.children().into_iter().cloned().collect::<Vec<_>>();
+    for (i, child) in children.iter().enumerate() {
+        let Some((new_child, unexchanged)) =
+            strip_work_table_round_robin(child, work_table)?
+        else {
+            continue;
+        };
+        if unexchanged && !is_exchange && !passes_rows_through {
+            return Ok(None);
+        }
+        // A recursive term references its work table once, so no other
+        // child can change.
+        let mut new_children = children.clone();
+        new_children[i] = new_child;
+        let new_plan = Arc::clone(plan).replace_children(
+            new_children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        return Ok(Some((new_plan, unexchanged && !is_exchange)));
+    }
+    Ok(None)
 }
 
 fn assign_work_table(
@@ -508,9 +630,14 @@ fn new_groups_mask(
 mod tests {
     use super::*;
     use crate::empty::EmptyExec;
-    use crate::projection::ProjectionExec;
+    use crate::joins::CrossJoinExec;
+    use crate::test::TestMemoryExec;
+    use crate::{ExecutionPlanProperties, collect, displayable};
 
+    use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::{binary, col, lit};
 
     fn empty_exec(fields: Vec<Field>) -> Arc<dyn ExecutionPlan> {
         Arc::new(EmptyExec::new(Arc::new(Schema::new(fields))))
@@ -563,6 +690,212 @@ mod tests {
         assert!(exec.schema().field(0).is_nullable());
         assert!(exec.static_term().schema().field(0).is_nullable());
         assert!(exec.recursive_term().schema().field(0).is_nullable());
+        Ok(())
+    }
+
+    /// Builds `WITH RECURSIVE t(n) AS (<starts> UNION ALL SELECT n + <step>
+    /// FROM t WHERE n < <limit>)` as `EnforceDistribution` plans it, with a
+    /// round-robin repartition over the work table. The static term emits one
+    /// batch per start value.
+    fn counter_plan(
+        starts: &[i64],
+        step: i64,
+        limit: i64,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batches = starts
+            .iter()
+            .map(|n| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![*n]))],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let static_term: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+
+        let work_table = Arc::new(WorkTableExec::new(
+            "t".to_string(),
+            Arc::clone(&schema),
+            None,
+        )?);
+        let repartition = Arc::new(RepartitionExec::try_new(
+            work_table,
+            Partitioning::RoundRobinBatch(4),
+        )?);
+        let n = col("n", &schema)?;
+        let predicate = binary(Arc::clone(&n), Operator::Lt, lit(limit), &schema)?;
+        let filter = Arc::new(FilterExec::try_new(predicate, repartition)?);
+        let next = binary(n, Operator::Plus, lit(step), &schema)?;
+        let projection = Arc::new(ProjectionExec::try_new(
+            vec![(next, "n".to_string())],
+            filter,
+        )?);
+        let recursive_term = Arc::new(CoalescePartitionsExec::new(projection));
+
+        Ok(Arc::new(RecursiveQueryExec::try_new(
+            "t".to_string(),
+            schema,
+            static_term,
+            recursive_term,
+            false,
+        )?))
+    }
+
+    #[test]
+    fn single_batch_recursive_term_skips_work_table_round_robin() -> Result<()> {
+        let plan = counter_plan(&[1, 2, 3, 4, 5], 1, 20)?;
+        let exec = plan.downcast_ref::<RecursiveQueryExec>().unwrap();
+        let single_batch =
+            remove_work_table_round_robin(exec.recursive_term(), &exec.work_table)
+                .expect("the work table round robin should be removed");
+
+        let display = displayable(single_batch.as_ref()).indent(true).to_string();
+        assert!(!display.contains("RepartitionExec"), "{display}");
+        assert!(display.contains("WorkTableExec"), "{display}");
+        // The operators below the coalesce now run on a single partition.
+        let coalesce_input = single_batch.children()[0];
+        assert_eq!(coalesce_input.output_partitioning().partition_count(), 1);
+
+        // Without a round robin over the work table there is nothing to remove.
+        assert!(remove_work_table_round_robin(&single_batch, &exec.work_table).is_none());
+
+        // A round robin over another work table, e.g. of a nested recursive
+        // query, is kept.
+        let other_work_table = Arc::new(WorkTable::new("t".to_string()));
+        assert!(
+            remove_work_table_round_robin(exec.recursive_term(), &other_work_table)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// Returns the round robin over a work table named `t`, the work table,
+    /// and a filter on it.
+    fn filtered_work_table() -> Result<(Arc<dyn ExecutionPlan>, Arc<WorkTable>)> {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let work_table = Arc::new(WorkTable::new("t".to_string()));
+        let exec = WorkTableExec::new("t".to_string(), Arc::clone(&schema), None)?
+            .with_new_state(Arc::clone(&work_table) as Arc<dyn Any + Send + Sync>)
+            .unwrap();
+        let repartition = Arc::new(RepartitionExec::try_new(
+            exec,
+            Partitioning::RoundRobinBatch(4),
+        )?);
+        let predicate = binary(col("n", &schema)?, Operator::Lt, lit(20i64), &schema)?;
+        let filter = Arc::new(FilterExec::try_new(predicate, repartition)?);
+        Ok((filter, work_table))
+    }
+
+    #[test]
+    fn work_table_round_robin_is_removed_below_an_exchange() -> Result<()> {
+        let (filter, work_table) = filtered_work_table()?;
+        let hash = Arc::new(RepartitionExec::try_new(
+            Arc::clone(&filter),
+            Partitioning::Hash(vec![col("n", &filter.schema())?], 4),
+        )?);
+        let stripped = remove_work_table_round_robin(&(hash as _), &work_table)
+            .expect("the work table round robin should be removed");
+        let display = displayable(stripped.as_ref()).indent(true).to_string();
+        assert!(!display.contains("RoundRobinBatch"), "{display}");
+        assert!(display.contains("Hash"), "{display}");
+        Ok(())
+    }
+
+    #[test]
+    fn work_table_round_robin_is_kept_below_a_join() -> Result<()> {
+        // The work table is the partitioned probe side of a join, which may
+        // produce many rows for each row of the work table.
+        let (filter, work_table) = filtered_work_table()?;
+        let build = empty_exec(vec![Field::new("m", DataType::Int64, false)]);
+        let join = Arc::new(CrossJoinExec::new(build, filter));
+        let coalesce = Arc::new(CoalescePartitionsExec::new(join));
+        assert!(remove_work_table_round_robin(&(coalesce as _), &work_table).is_none());
+        Ok(())
+    }
+
+    /// Runs `plan` and returns its sorted output, the number of non-empty
+    /// output batches, and the number of iterations that ran without the work
+    /// table round robin.
+    async fn run_counter(
+        plan: Arc<dyn ExecutionPlan>,
+        batch_size: usize,
+    ) -> Result<(Vec<i64>, usize, usize)> {
+        let config = datafusion_execution::config::SessionConfig::new()
+            .with_batch_size(batch_size);
+        let context = Arc::new(TaskContext::default().with_session_config(config));
+        let batches = collect(Arc::clone(&plan), context).await?;
+        let mut values = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        let single_partition_iterations = plan
+            .metrics()
+            .unwrap()
+            .sum_by_name("single_partition_iterations")
+            .unwrap()
+            .as_usize();
+        let output_batches = batches.iter().filter(|b| b.num_rows() > 0).count();
+        Ok((values, output_batches, single_partition_iterations))
+    }
+
+    fn expected_counter(starts: &[i64], step: i64, limit: i64) -> Vec<i64> {
+        let mut expected = starts
+            .iter()
+            .flat_map(|start| {
+                (0..)
+                    .map(move |i| start + i * step)
+                    .take_while(move |n| *n < limit + step)
+            })
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        expected
+    }
+
+    #[tokio::test]
+    async fn recursive_query_runs_small_iterations_without_round_robin() -> Result<()> {
+        // The work table holds 5 rows in 5 batches, then shrinks by one row per
+        // iteration once the counters reach 20. There are 20 iterations.
+        let starts = [1, 2, 3, 4, 5];
+        let expected = expected_counter(&starts, 1, 20);
+
+        // Every work table fits in one batch of 8192 rows.
+        let (values, _, fast) = run_counter(counter_plan(&starts, 1, 20)?, 8192).await?;
+        assert_eq!(values, expected);
+        assert_eq!(fast, 20);
+
+        // With a batch size of 2, only the last two iterations, with 2 rows and
+        // 1 row left, skip the round robin.
+        let (values, _, fast) = run_counter(counter_plan(&starts, 1, 20)?, 2).await?;
+        assert_eq!(values, expected);
+        assert_eq!(fast, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recursive_query_merges_small_work_table_of_several_batches() -> Result<()> {
+        // The static term emits two batches, and the round robin would keep
+        // them apart in every iteration. Merging them lets every iteration
+        // skip the round robin: 30 iterations with 2 rows and a last one with
+        // the single row 61.
+        let starts = [1, 2];
+        let (values, batches, fast) =
+            run_counter(counter_plan(&starts, 2, 60)?, 8192).await?;
+        assert_eq!(values, expected_counter(&starts, 2, 60));
+        assert_eq!(fast, 31);
+        // The two static batches, then one batch per iteration that produced
+        // rows. Without the merge each of the 30 would produce two batches.
+        assert_eq!(batches, 2 + 30);
         Ok(())
     }
 }
