@@ -334,6 +334,19 @@ impl TopKDynamicFilters {
 // Guesstimate for memory allocation: estimated number of bytes used per row in the RowConverter
 const ESTIMATED_BYTES_PER_ROW: usize = 20;
 
+/// `Some(is_negative)` when `value` is a float zero.
+fn float_zero_sign(value: &ScalarValue) -> Option<bool> {
+    match value {
+        ScalarValue::Float16(Some(v)) if v.to_f32() == 0.0 => Some(v.is_sign_negative()),
+        ScalarValue::Float32(Some(v)) if *v == 0.0 => Some(v.is_sign_negative()),
+        ScalarValue::Float64(Some(v)) if *v == 0.0 => Some(v.is_sign_negative()),
+        ScalarValue::Dictionary(_, inner) | ScalarValue::RunEndEncoded(_, _, inner) => {
+            float_zero_sign(inner)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn build_sort_fields(
     ordering: &[PhysicalSortExpr],
     schema: &SchemaRef,
@@ -630,13 +643,23 @@ impl TopK {
                 break;
             }
 
+            // SQL comparisons treat `-0.0` and `0.0` as equal, but the heap
+            // orders `-0.0` first. When the other zero sorts before the
+            // threshold (`0.0` ascending, `-0.0` descending), `col < 0.0` and
+            // `col = 0.0 AND <later keys>` can drop it although it belongs in
+            // the TopK. Keep every zero instead (`col <= 0.0`), which makes the
+            // later keys redundant.
+            let zero_threshold = float_zero_sign(value)
+                .is_some_and(|negative| negative == sort_expr.options.descending);
+
             // Create the appropriate operator based on sort order
-            let op = if sort_expr.options.descending {
+            let op = match (sort_expr.options.descending, zero_threshold) {
                 // For descending sort, we want col > threshold (exclude smaller values)
-                Operator::Gt
-            } else {
+                (true, false) => Operator::Gt,
+                (true, true) => Operator::GtEq,
                 // For ascending sort, we want col < threshold (exclude larger values)
-                Operator::Lt
+                (false, false) => Operator::Lt,
+                (false, true) => Operator::LtEq,
             };
 
             let value_null = value.is_null();
@@ -694,6 +717,10 @@ impl TopK {
                     prev_sort_expr =
                         Some(Arc::new(BinaryExpr::new(p, Operator::And, eq_expr)));
                 }
+            }
+
+            if zero_threshold {
+                break;
             }
         }
 
