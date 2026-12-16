@@ -850,6 +850,8 @@ impl PartialSortStream {
                         continue;
                     }
 
+                    let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
+                    let _timer = elapsed_compute.timer();
                     let prefix_ranges = self.get_prefix_ranges(&batch)?;
                     let boundary_changed = self
                         .pending_prefix_batches
@@ -917,6 +919,8 @@ impl PartialSortStream {
                 }
                 Some(Err(e)) => return Poll::Ready(Some(Err(e))),
                 None => {
+                    let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
+                    let _timer = elapsed_compute.timer();
                     // Once input is consumed, the trailing prefix is complete.
                     let completed_batches =
                         std::mem::take(&mut self.pending_prefix_batches);
@@ -1168,6 +1172,13 @@ impl PartialSortStream {
             }
 
             let row_count = prefix_range.len();
+            // A single row needs no sort. Sorting each one is what dominates
+            // when the prefix is close to unique.
+            if row_count == 1 {
+                interleave_indices.push(completed.source_row(prefix_range.start));
+                remaining_fetch -= 1;
+                continue;
+            }
             let prefix_fetch = remaining_fetch.min(row_count);
             sorted_indices.clear();
             if let Some(suffix_ordering) = &self.suffix_ordering {
@@ -1750,6 +1761,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_partial_sort_single_row_prefixes() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("prefix", DataType::Int32, false),
+            Field::new("suffix", DataType::Int32, false),
+        ]));
+        let ordering: LexOrdering = [
+            PhysicalSortExpr::new_default(col("prefix", &schema)?),
+            PhysicalSortExpr::new_default(col("suffix", &schema)?),
+        ]
+        .into();
+        let unique = (0..20).collect::<Vec<_>>();
+        // Groups of 1, 3, 1, 1, 2, ... rows
+        let mixed = vec![
+            0, 1, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 7, 7, 8, 9, 9, 10, 11, 12,
+        ];
+
+        for prefixes in [unique, mixed] {
+            let suffixes = (0..20).rev().collect::<Vec<_>>();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(prefixes)),
+                    Arc::new(Int32Array::from(suffixes)),
+                ],
+            )?;
+            for (input_rows, batch_size, fetch) in [1, 3, 7, 20]
+                .into_iter()
+                .cartesian_product([1, 4, 8192])
+                .cartesian_product([None, Some(1), Some(6), Some(100)])
+                .map(|((input_rows, batch_size), fetch)| (input_rows, batch_size, fetch))
+            {
+                let batches = (0..batch.num_rows())
+                    .step_by(input_rows)
+                    .map(|offset| {
+                        batch.slice(offset, input_rows.min(batch.num_rows() - offset))
+                    })
+                    .collect::<Vec<_>>();
+                let input: Arc<dyn ExecutionPlan> =
+                    TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+                let task_ctx = Arc::new(TaskContext::default().with_session_config(
+                    SessionConfig::new().with_batch_size(batch_size),
+                ));
+                let partial_sort = Arc::new(
+                    PartialSortExec::new(ordering.clone(), Arc::clone(&input), 1)
+                        .with_fetch(fetch),
+                );
+                let full_sort =
+                    Arc::new(SortExec::new(ordering.clone(), input).with_fetch(fetch));
+                let actual = collect(partial_sort, Arc::clone(&task_ctx)).await?;
+                let expected = collect(full_sort, Arc::clone(&task_ctx)).await?;
+                assert_eq!(
+                    batches_to_string(&actual),
+                    batches_to_string(&expected),
+                    "input_rows={input_rows} batch_size={batch_size} fetch={fetch:?}",
+                );
+                assert!(
+                    actual
+                        .iter()
+                        .all(|batch| batch.num_rows() <= batch_size.max(input_rows))
+                );
+                assert_eq!(task_ctx.runtime_env().memory_pool.reserved(), 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_partial_sort_cross_batch_null_nan_prefixes() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("prefix", DataType::Float64, true),
@@ -2236,6 +2314,8 @@ mod tests {
             assert_eq!(fallback_count(&metrics), 0);
             assert_eq!(metrics.spill_count().unwrap_or(0), 0);
             assert_eq!(metrics.output_rows().unwrap(), 10_000);
+            // More than the 1ns minimum that is reported without any timing.
+            assert!(metrics.elapsed_compute().unwrap() > 1);
         }
         Ok(())
     }
