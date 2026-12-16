@@ -272,3 +272,101 @@ SET datafusion.execution.target_partitions = 4;
 
 statement ok
 RESET datafusion.explain.physical_plan_only;
+
+# The Parquet statistics of `a` have equal minimum and maximum, but `a` also holds
+# NULLs that pass the filter, so it is not constant. `c` is not nullable, and is.
+query I
+COPY (SELECT * FROM (VALUES
+  (3, 1, 7), (NULL, 2, 7), (3, 2, 7), (NULL, 2, 7), (3, 3, 7)
+) AS v(a, b, c))
+TO 'test_files/scratch/filter_without_sort_exec/single_value.parquet' STORED AS PARQUET;
+----
+5
+
+statement ok
+CREATE EXTERNAL TABLE single_value STORED AS PARQUET
+LOCATION 'test_files/scratch/filter_without_sort_exec/single_value.parquet';
+
+query I
+SELECT a FROM single_value WHERE (a = 3 OR b = 2) AND b > 0 ORDER BY a NULLS FIRST;
+----
+NULL
+NULL
+3
+3
+3
+
+query II
+SELECT a, rank() OVER (ORDER BY a) AS r FROM single_value
+WHERE (a = 3 OR b = 2) AND b > 0 ORDER BY r;
+----
+3 1
+3 1
+3 1
+NULL 4
+NULL 4
+
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT a FROM single_value WHERE (a = 3 OR b = 2) AND b > 0 ORDER BY a;
+----
+physical_plan
+01)SortPreservingMergeExec: [a@0 ASC NULLS LAST]
+02)--SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----FilterExec: (a@0 = 3 OR b@1 = 2) AND b@1 > 0, projection=[a@0]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/filter_without_sort_exec/single_value.parquet]]}, projection=[a, b], file_type=parquet, predicate=(a@0 = 3 OR b@1 = 2) AND b@1 > 0, sort_order_for_reorder=[a@0 ASC NULLS LAST], pruning_predicate=(a_null_count@2 != row_count@3 AND a_min@0 <= 3 AND 3 <= a_max@1 OR b_null_count@6 != row_count@3 AND b_min@4 <= 2 AND 2 <= b_max@5) AND b_null_count@6 != row_count@3 AND b_max@5 > 0, required_guarantees=[]
+
+query TT
+EXPLAIN SELECT c FROM single_value WHERE (c = 7 OR b = 2) AND b > 0 ORDER BY c;
+----
+physical_plan
+01)CoalescePartitionsExec
+02)--FilterExec: (c@1 = 7 OR b@0 = 2) AND b@0 > 0, projection=[c@1]
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/filter_without_sort_exec/single_value.parquet]]}, projection=[b, c], file_type=parquet, predicate=(c@2 = 7 OR b@1 = 2) AND b@1 > 0, pruning_predicate=(c_null_count@2 != row_count@3 AND c_min@0 <= 7 AND 7 <= c_max@1 OR b_null_count@6 != row_count@3 AND b_min@4 <= 2 AND 2 <= b_max@5) AND b_null_count@6 != row_count@3 AND b_max@5 > 0, required_guarantees=[]
+
+# ROLLUP adds a NULL to a key that has none in the table
+query TT
+EXPLAIN SELECT c FROM (SELECT c, count(*) AS n FROM single_value GROUP BY ROLLUP(c))
+WHERE n > 0 AND (c IS NULL OR n > 1) ORDER BY c;
+----
+physical_plan
+01)SortPreservingMergeExec: [c@0 ASC NULLS LAST]
+02)--SortExec: expr=[c@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----FilterExec: count(Int64(1))@1 > 0 AND (c@0 IS NULL OR count(Int64(1))@1 > 1), projection=[c@0]
+04)------ProjectionExec: expr=[c@0 as c, count(Int64(1))@2 as count(Int64(1))]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[c@0 as c, __grouping_id@1 as __grouping_id], aggr=[count(Int64(1))]
+06)----------RepartitionExec: partitioning=Hash([c@0, __grouping_id@1], 4), input_partitions=1
+07)------------AggregateExec: mode=Partial, gby=[(NULL as c), (c@0 as c)], aggr=[count(Int64(1))]
+08)--------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/filter_without_sort_exec/single_value.parquet]]}, projection=[c], file_type=parquet
+
+query II
+SELECT c, n FROM (SELECT c, count(*) AS n FROM single_value GROUP BY ROLLUP(c))
+WHERE n > 0 AND (c IS NULL OR n > 1) ORDER BY c;
+----
+7 5
+NULL 5
+
+statement ok
+DROP TABLE single_value;
+
+# `a` is nullable, but the table is known to hold no NULLs, so the filter leaves one
+# value and no sort is needed.
+statement ok
+CREATE TABLE no_nulls (a BIGINT) AS VALUES (3), (4), (3);
+
+query TT
+EXPLAIN SELECT a FROM no_nulls WHERE -a = -3 ORDER BY a;
+----
+physical_plan
+01)FilterExec: (- a@0) = -3
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+DROP TABLE no_nulls;
+
+statement ok
+RESET datafusion.explain.physical_plan_only;

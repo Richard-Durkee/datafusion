@@ -591,12 +591,11 @@ impl FilterExec {
         // Combine the equal predicates with the input equivalence properties
         // to construct the equivalence properties:
         let schema = input.schema();
+        let input_stats =
+            StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new())?;
         let stats = Self::statistics_helper(
             &schema,
-            Arc::unwrap_or_clone(
-                StatisticsContext::new()
-                    .compute(input.as_ref(), &StatisticsArgs::new())?,
-            ),
+            Statistics::clone(&input_stats),
             predicate,
             default_selectivity,
         )?;
@@ -606,10 +605,20 @@ impl FilterExec {
             eq_properties.add_equal_conditions(Arc::clone(lhs), Arc::clone(rhs))?
         }
         // Add the columns that have only one viable value (singleton) after
-        // filtering to constants.
+        // filtering to constants. The minimum and maximum say nothing about NULLs,
+        // which would be a second value.
+        let has_no_nulls = |idx: usize| {
+            !schema.field(idx).is_nullable()
+                || [&input_stats, &stats]
+                    .iter()
+                    .any(|s| s.column_statistics[idx].null_count == Precision::Exact(0))
+        };
         let constants = collect_columns(predicate)
             .into_iter()
-            .filter(|column| stats.column_statistics[column.index()].is_singleton())
+            .filter(|column| {
+                stats.column_statistics[column.index()].is_singleton()
+                    && has_no_nulls(column.index())
+            })
             .map(|column| {
                 let value = stats.column_statistics[column.index()]
                     .min_value
