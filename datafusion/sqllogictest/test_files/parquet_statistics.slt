@@ -542,3 +542,60 @@ RESET datafusion.explain.physical_plan_only;
 
 statement ok
 RESET datafusion.explain.show_statistics;
+
+# Every order and every item of `sales` occurs in `returns`, but 900 of the 1000
+# (order, item) pairs do not. `dates` is smaller than that and is the build side.
+statement ok
+COPY (SELECT value % 100 AS o, value / 100 AS i, value % 20 AS d FROM generate_series(0, 999))
+TO 'test_files/scratch/parquet_statistics/sales.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT value AS ro, value % 10 AS ri FROM generate_series(0, 99))
+TO 'test_files/scratch/parquet_statistics/returns.parquet' STORED AS PARQUET;
+
+statement ok
+COPY (SELECT value AS id FROM generate_series(0, 19))
+TO 'test_files/scratch/parquet_statistics/dates.parquet' STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE sales STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/sales.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE returns STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/returns.parquet';
+
+statement ok
+CREATE EXTERNAL TABLE dates STORED AS PARQUET LOCATION 'test_files/scratch/parquet_statistics/dates.parquet';
+
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT sales.o, dates.id FROM sales LEFT JOIN returns ON o = ro AND i = ri
+JOIN dates ON d = id WHERE ro IS NULL;
+----
+physical_plan
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(id@0, d@1)], projection=[o@1, id@0]
+02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/dates.parquet]]}, projection=[id], file_type=parquet
+03)--FilterExec: ro@2 IS NULL, projection=[o@0, d@1]
+04)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(ro@0, o@0), (ri@1, i@1)], projection=[o@2, d@4, ro@0]
+06)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/returns.parquet]]}, projection=[ro, ri], file_type=parquet
+07)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_statistics/sales.parquet]]}, projection=[o, i, d], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+query I
+SELECT count(*) FROM sales LEFT JOIN returns ON o = ro AND i = ri
+JOIN dates ON d = id WHERE ro IS NULL;
+----
+900
+
+statement ok
+DROP TABLE sales;
+
+statement ok
+DROP TABLE returns;
+
+statement ok
+DROP TABLE dates;
+
+statement ok
+RESET datafusion.explain.physical_plan_only;

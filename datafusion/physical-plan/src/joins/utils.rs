@@ -652,16 +652,33 @@ fn estimate_join_cardinality(
             } else {
                 0
             };
+            let num_rows = inner_rows
+                .saturating_add(unmatched_left)
+                .saturating_add(unmatched_right);
+            let left_padded = right_preserved.then(|| {
+                unmatched_right.max(estimate_unmatched_key_tuples(
+                    &right_keys_stats,
+                    &left_keys_stats,
+                    null_equality,
+                ))
+            });
+            let right_padded = left_preserved.then(|| {
+                unmatched_left.max(estimate_unmatched_key_tuples(
+                    &left_keys_stats,
+                    &right_keys_stats,
+                    null_equality,
+                ))
+            });
             let left_side = JoinSideRows {
                 input: left_rows,
-                own: inner_rows.saturating_add(unmatched_left),
-                padded: right_preserved.then_some(unmatched_right),
+                own: num_rows.saturating_sub(left_padded.unwrap_or(0)),
+                padded: left_padded,
                 preserved: left_preserved,
             };
             let right_side = JoinSideRows {
                 input: right_rows,
-                own: inner_rows.saturating_add(unmatched_right),
-                padded: left_preserved.then_some(unmatched_left),
+                own: num_rows.saturating_sub(right_padded.unwrap_or(0)),
+                padded: right_padded,
                 preserved: right_preserved,
             };
             let mut left_column_statistics = left_stats.column_statistics;
@@ -692,9 +709,7 @@ fn estimate_join_cardinality(
             );
 
             Some(PartialJoinStatistics {
-                num_rows: inner_rows
-                    .saturating_add(unmatched_left)
-                    .saturating_add(unmatched_right),
+                num_rows,
                 total_byte_size: Precision::Absent,
                 // Apart from the null counts estimated above, we just combine
                 // the existing statistics, which might yield subpar results
@@ -948,6 +963,52 @@ fn estimate_join_unmatched_rows(
         .unwrap_or(0)
         .min(rows);
     Some(rows.saturating_sub(matched).max(unmatched_nulls))
+}
+
+/// Estimates input rows with no match from the distinct tuples of a composite
+/// key. Every value of each key column can occur on the other side although most
+/// tuples do not. Returns 0 for a single key, if a key lacks statistics, and for
+/// null-safe keys, since distinct counts leave out NULL.
+///
+/// The key columns are assumed to be independent, and a distinct count may come
+/// from a value range, so this can be too high, for example for a composite
+/// foreign key to a smaller table.
+fn estimate_unmatched_key_tuples(
+    input: &Statistics,
+    other: &Statistics,
+    null_equality: NullEquality,
+) -> usize {
+    if input.column_statistics.len() < 2
+        || null_equality == NullEquality::NullEqualsNull
+        || !input
+            .column_statistics
+            .iter()
+            .chain(&other.column_statistics)
+            .all(has_distinct_estimate)
+    {
+        return 0;
+    }
+    let distinct_tuples = |side: &Statistics| {
+        let rows = *side.num_rows.get_value()?;
+        side.column_statistics
+            .iter()
+            .map(|key| max_distinct_count(&side.num_rows, key).get_value().copied())
+            .try_fold(1usize, |tuples, distinct| {
+                Some(tuples.saturating_mul(distinct?))
+            })
+            .map(|tuples| tuples.min(rows))
+    };
+    match (
+        input.num_rows.get_value(),
+        distinct_tuples(input),
+        distinct_tuples(other),
+    ) {
+        (Some(&rows), Some(tuples), Some(other_tuples)) if tuples > other_tuples => {
+            let unmatched = (tuples - other_tuples) as u128;
+            (rows as u128 * unmatched / tuples as u128) as usize
+        }
+        _ => 0,
+    }
 }
 
 /// Row counts for one side of a join that keeps both sides' columns.
@@ -1240,13 +1301,7 @@ fn estimate_semi_join_cardinality(
     let mut has_selectivity_estimate = false;
 
     for (outer_stat, inner_stat) in outer_key_stats.iter().zip(inner_key_stats.iter()) {
-        let outer_has_stats = outer_stat.distinct_count.get_value().is_some()
-            || (outer_stat.min_value.get_value().is_some()
-                && outer_stat.max_value.get_value().is_some());
-        let inner_has_stats = inner_stat.distinct_count.get_value().is_some()
-            || (inner_stat.min_value.get_value().is_some()
-                && inner_stat.max_value.get_value().is_some());
-        if !outer_has_stats || !inner_has_stats {
+        if !has_distinct_estimate(outer_stat) || !has_distinct_estimate(inner_stat) {
             continue;
         }
 
@@ -1281,6 +1336,14 @@ fn estimate_semi_join_cardinality(
     } else {
         None
     }
+}
+
+/// Whether a column has a distinct count, or the minimum and maximum that
+/// [`max_distinct_count`] can derive one from for types with a known range size.
+fn has_distinct_estimate(stats: &ColumnStatistics) -> bool {
+    stats.distinct_count.get_value().is_some()
+        || (stats.min_value.get_value().is_some()
+            && stats.max_value.get_value().is_some())
 }
 
 /// Estimate the number of maximum distinct values that can be present in the
@@ -4188,6 +4251,89 @@ mod tests {
             assert_eq!(
                 stats.column_statistics[1].null_count,
                 Inexact(50),
+                "{join_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_join_null_counts_composite_key() {
+        // 1000 sales of 100 orders and 50 items, 100 of them returned. Every
+        // order and item can occur among the returns, but 900 sales cannot.
+        let key = |max| create_column_stats(Exact(1), Exact(max), Absent, Exact(0));
+        let sales = create_stats(Some(1000), vec![key(100), key(50)], true);
+        let returns = create_stats(Some(100), vec![key(100), key(50)], true);
+        let on = |keys: usize| -> JoinOn {
+            (0..keys)
+                .map(|i| {
+                    (
+                        Arc::new(Column::new("k", i)) as _,
+                        Arc::new(Column::new("k", i)) as _,
+                    )
+                })
+                .collect()
+        };
+        let padded = |join_type, left: &Statistics, right: &Statistics, keys| {
+            let stats = estimate_join_cardinality(
+                &join_type,
+                left.clone(),
+                right.clone(),
+                &on(keys),
+                NullEquality::NullEqualsNothing,
+            )
+            .unwrap();
+            assert_eq!(stats.num_rows, 1000, "{join_type}");
+            // The first key of each side
+            [0, 2].map(|i| stats.column_statistics[i].null_count)
+        };
+
+        let (left, right) = (JoinType::Left, JoinType::Right);
+        assert_eq!(padded(left, &sales, &returns, 2), [Exact(0), Inexact(900)]);
+        assert_eq!(padded(right, &returns, &sales, 2), [Inexact(900), Exact(0)]);
+        // The preserved side has fewer tuples, so all of them may match.
+        assert_eq!(padded(left, &returns, &sales, 2), [Exact(0), Inexact(0)]);
+        // A single key is estimated from its own distinct count.
+        assert_eq!(padded(left, &sales, &returns, 1), [Exact(0), Inexact(0)]);
+
+        // All 1000 rows can match, but nothing tells that the second key of
+        // `unknown` has few distinct values too.
+        let known = create_stats(Some(1000), vec![key(10), key(10)], true);
+        let mut unknown = known.clone();
+        unknown.column_statistics[1] = ColumnStatistics::new_unknown();
+        assert_eq!(padded(left, &unknown, &known, 2), [Exact(0), Inexact(0)]);
+
+        // Distinct counts leave out NULLs, which match here.
+        let null_safe = estimate_join_cardinality(
+            &left,
+            sales.clone(),
+            returns.clone(),
+            &on(2),
+            NullEquality::NullEqualsNull,
+        )
+        .unwrap();
+        assert_eq!(null_safe.column_statistics[2].null_count, Inexact(0));
+
+        // Padding replaces rows of the padded side, so its NULLs scale down.
+        let mut returns = returns;
+        returns.column_statistics.push(create_column_stats(
+            Absent,
+            Absent,
+            Absent,
+            Exact(50),
+        ));
+        for join_type in [JoinType::Left, JoinType::Full] {
+            let stats = estimate_join_cardinality(
+                &join_type,
+                sales.clone(),
+                returns.clone(),
+                &on(2),
+                NullEquality::NullEqualsNothing,
+            )
+            .unwrap();
+            assert_eq!(stats.num_rows, 1000, "{join_type}");
+            assert_eq!(
+                stats.column_statistics[4].null_count,
+                Inexact(900 + 50),
                 "{join_type}"
             );
         }
