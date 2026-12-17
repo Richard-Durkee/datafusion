@@ -38,7 +38,6 @@
 //! The plan buffers the trailing prefix group across incoming batches and
 //! continues partial sorting once that group is complete.
 
-use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::pin::Pin;
@@ -64,17 +63,18 @@ use crate::{
     SendableRecordBatchStream, Statistics, validate_child_count,
 };
 
-use arrow::compute::{
-    SortColumn, concat, concat_batches, interleave_record_batch, lexsort_to_indices,
-};
-use arrow::datatypes::SchemaRef;
+use arrow::array::{Array, ArrayData};
+use arrow::compute::{SortColumn, concat, interleave_record_batch, lexsort_to_indices};
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow_ord::ord::make_comparator;
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::evaluate_partition_ranges;
-use datafusion_common::utils::memory::get_record_batch_memory_size;
+use datafusion_common::utils::memory::{
+    RecordBatchMemoryCounter, RecordBatchMemoryTracker,
+};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{RecordBatchStream, TaskContext};
 use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
@@ -530,6 +530,7 @@ impl ExecutionPlan for PartialSortExec {
                     context: Arc::clone(&context),
                     metrics_set: self.metrics_set.clone(),
                     reservation,
+                    buffered_memory: RecordBatchMemoryTracker::new(),
                     fallback_count: MetricBuilder::new(&self.metrics_set)
                         .counter("full_sort_fallbacks", partition),
                 })
@@ -548,8 +549,7 @@ impl ExecutionPlan for PartialSortExec {
             fetch: self.fetch,
             is_closed: false,
             batch_size: context.session_config().batch_size().max(1),
-            output_queue: VecDeque::new(),
-            queued_bytes: 0,
+            sorted_output: None,
             spill_fallback,
             fallback_stream: None,
             baseline_metrics,
@@ -591,10 +591,8 @@ struct PartialSortStream {
     is_closed: bool,
     /// Target number of rows per output batch
     batch_size: usize,
-    /// Sorted output waiting to be returned
-    output_queue: VecDeque<RecordBatch>,
-    /// Memory size of the batches in `output_queue`
-    queued_bytes: usize,
+    /// Sorted prefix groups that have not been returned completely
+    sorted_output: Option<SortedOutput>,
     /// Set for bounded inputs: tracks buffered memory and holds what is needed
     /// to fall back to a spilling full sort when the reservation fails.
     spill_fallback: Option<SpillFallback>,
@@ -612,6 +610,11 @@ struct SpillFallback {
     metrics_set: ExecutionPlanMetricsSet,
     /// Covers the buffered batches and the sort of completed prefix groups
     reservation: MemoryReservation,
+    /// Memory of every batch the stream holds: the pending and completed prefix
+    /// groups and the queued output. These batches can share buffers (the input
+    /// may be slices of one large batch, and each input batch is itself split at
+    /// the last prefix boundary), and a shared buffer is counted once.
+    buffered_memory: RecordBatchMemoryTracker,
     /// Number of times this partition fell back to a full sort (0 or 1)
     fallback_count: Count,
 }
@@ -671,6 +674,44 @@ impl CompletedPrefixes {
 
     fn into_batches(self) -> Vec<RecordBatch> {
         self.batches
+    }
+
+    /// Estimates the memory needed to sort the completed groups, in addition to
+    /// the batches themselves: the row indices, and one copy of the rows for the
+    /// concatenated sort columns and the output batch being built.
+    fn sort_memory_size(&self) -> usize {
+        // Rows of the interleave, and of the sort of one group
+        const INDEX_BYTES_PER_ROW: usize =
+            size_of::<(usize, usize)>() + size_of::<usize>() + size_of::<u32>();
+
+        let num_rows = self.batch_ends.last().copied().unwrap_or(0);
+        let mut total = num_rows * INDEX_BYTES_PER_ROW;
+        for column in 0..self.batches[0].num_columns() {
+            let mut counter = RecordBatchMemoryCounter::new();
+            let mut sliced_bytes = 0_usize;
+            let mut dictionary_bytes = 0_usize;
+            for batch in &self.batches {
+                let array = batch.column(column);
+                let unique_bytes = counter.count_array(array.as_ref());
+                let data = array.to_data();
+                let values_bytes = dictionary_values_size(&data);
+                dictionary_bytes = dictionary_bytes.saturating_add(values_bytes);
+                // The slice size includes the dictionaries, which are added below
+                sliced_bytes = sliced_bytes.saturating_add(
+                    data.get_slice_memory_size()
+                        .unwrap_or(unique_bytes)
+                        .saturating_sub(values_bytes),
+                );
+            }
+            // Slices of nested and view arrays report data outside of the slice,
+            // so do not count more than the buffers hold. An output batch can
+            // contain the dictionary of every input batch, even if they are all
+            // the same.
+            total = total
+                .saturating_add(sliced_bytes.min(counter.memory_usage()))
+                .saturating_add(dictionary_bytes);
+        }
+        total
     }
 
     /// Returns each prefix range in the logical concatenation of `batches`.
@@ -809,10 +850,8 @@ impl PartialSortStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<RecordBatch>>> {
         loop {
-            if let Some(batch) = self.output_queue.pop_front() {
-                self.queued_bytes -= get_record_batch_memory_size(&batch);
-                self.shrink_reservation_to_buffered();
-                return Poll::Ready(Some(Ok(batch)));
+            if let Some(batch) = self.next_sorted_batch() {
+                return Poll::Ready(Some(batch));
             }
             if self.is_closed {
                 return Poll::Ready(None);
@@ -886,6 +925,8 @@ impl PartialSortStream {
                                 .map(|range| pending_rows + range.end),
                         );
 
+                        self.retain(&completed_batch);
+                        self.retain(&trailing_batch);
                         completed_batches.push(completed_batch);
                         self.pending_prefix_batches.push(trailing_batch);
                         Some(CompletedPrefixes::new(
@@ -895,9 +936,11 @@ impl PartialSortStream {
                     } else if boundary_changed {
                         let completed_batches =
                             std::mem::take(&mut self.pending_prefix_batches);
+                        self.retain(&batch);
                         self.pending_prefix_batches.push(batch);
                         Some(CompletedPrefixes::single(completed_batches))
                     } else {
+                        self.retain(&batch);
                         self.pending_prefix_batches.push(batch);
                         None
                     };
@@ -912,8 +955,7 @@ impl PartialSortStream {
                     }
 
                     if let Some(completed) = completed {
-                        let sorted_batches = self.sort_completed_prefixes(completed)?;
-                        self.enqueue_output(sorted_batches);
+                        self.sort_completed_prefixes(completed)?;
                         self.shrink_reservation_to_buffered();
                     }
                 }
@@ -939,8 +981,7 @@ impl PartialSortStream {
                     // Release the input pipeline's resources before sorting.
                     let input_schema = self.input.schema();
                     self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
-                    let remaining_batches = self.sort_completed_prefixes(completed)?;
-                    self.enqueue_output(remaining_batches);
+                    self.sort_completed_prefixes(completed)?;
                     self.close();
                 }
             }
@@ -954,44 +995,96 @@ impl PartialSortStream {
         let input_schema = self.input.schema();
         self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
         self.fallback_stream = None;
-        self.pending_prefix_batches.clear();
+        let pending_batches = std::mem::take(&mut self.pending_prefix_batches);
+        self.release_all(&pending_batches);
         self.shrink_reservation_to_buffered();
     }
 
-    fn enqueue_output(&mut self, batches: Vec<RecordBatch>) {
-        for batch in batches {
-            if batch.num_rows() > 0 {
-                self.queued_bytes += get_record_batch_memory_size(&batch);
-                self.output_queue.push_back(batch);
+    /// Returns the next batch of `sorted_output`, if there is any left.
+    fn next_sorted_batch(&mut self) -> Option<Result<RecordBatch>> {
+        let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
+        let _timer = elapsed_compute.timer();
+        match self.sorted_output.take()? {
+            SortedOutput::Batch(batch) => {
+                self.release(&batch);
+                self.shrink_reservation_to_buffered();
+                (batch.num_rows() > 0).then_some(Ok(batch))
+            }
+            SortedOutput::Interleave {
+                batches,
+                indices,
+                emitted,
+            } => {
+                let end = indices.len().min(emitted + self.batch_size);
+                let result = (emitted < end)
+                    .then(|| interleave_batches(&batches, &indices[emitted..end]));
+                if end < indices.len() && matches!(result, Some(Ok(_))) {
+                    self.sorted_output = Some(SortedOutput::Interleave {
+                        batches,
+                        indices,
+                        emitted: end,
+                    });
+                } else {
+                    self.release_all(&batches);
+                    self.shrink_reservation_to_buffered();
+                }
+                result
             }
         }
     }
 
-    /// Resizes the reservation to cover the pending batches, plus the
-    /// completed batches and their sorted copy. Returns `false` if the memory
-    /// pool refuses, in which case the caller should fall back to a full sort.
+    /// Counts the memory of a batch the stream starts to hold.
+    fn retain(&mut self, batch: &RecordBatch) {
+        if let Some(spill_fallback) = &mut self.spill_fallback {
+            spill_fallback.buffered_memory.count_batch(batch);
+        }
+    }
+
+    /// Releases the memory of a batch the stream no longer holds.
+    fn release(&mut self, batch: &RecordBatch) {
+        if let Some(spill_fallback) = &mut self.spill_fallback {
+            spill_fallback.buffered_memory.uncount_batch(batch);
+        }
+    }
+
+    fn release_all(&mut self, batches: &[RecordBatch]) {
+        for batch in batches {
+            self.release(batch);
+        }
+    }
+
+    /// Resizes the reservation to cover all buffered batches, plus what is
+    /// needed to sort the completed ones. Returns `false` if the memory pool
+    /// refuses, in which case the caller should fall back to a full sort.
     /// Always returns `true` for unbounded inputs, which are not tracked.
     fn try_reserve_buffered(&self, completed: Option<&CompletedPrefixes>) -> bool {
         let Some(spill_fallback) = &self.spill_fallback else {
             return true;
         };
-        let completed_bytes = completed
-            .map(|completed| batches_memory_size(&completed.batches))
+        let sort_bytes = completed
+            .map(CompletedPrefixes::sort_memory_size)
             .unwrap_or(0);
-        let pending_bytes = batches_memory_size(&self.pending_prefix_batches);
         spill_fallback
             .reservation
-            .try_resize(pending_bytes + 2 * completed_bytes + self.queued_bytes)
+            .try_resize(
+                spill_fallback
+                    .buffered_memory
+                    .memory_usage()
+                    .saturating_add(sort_bytes),
+            )
             .is_ok()
     }
 
-    /// Resizes the reservation to the pending batches and queued output.
+    /// Resizes the reservation to the batches that are still buffered. Keeps
+    /// the memory reserved for sorting until the sorted output is complete.
     fn shrink_reservation_to_buffered(&self) {
+        if matches!(self.sorted_output, Some(SortedOutput::Interleave { .. })) {
+            return;
+        }
         if let Some(spill_fallback) = &self.spill_fallback {
-            let pending_bytes = batches_memory_size(&self.pending_prefix_batches);
             spill_fallback
                 .reservation
-                .resize(pending_bytes + self.queued_bytes);
+                .resize(spill_fallback.buffered_memory.memory_usage());
         }
     }
 
@@ -1102,39 +1195,41 @@ impl PartialSortStream {
         Ok(())
     }
 
-    fn sort_completed_prefixes(
-        self: &mut Pin<&mut Self>,
-        completed: CompletedPrefixes,
-    ) -> Result<Vec<RecordBatch>> {
+    /// Sorts the completed prefix groups and stores them in `sorted_output`.
+    fn sort_completed_prefixes(&mut self, completed: CompletedPrefixes) -> Result<()> {
         // A single prefix in a single batch is at most one input batch. Larger
         // groups go through the interleave path, which never concatenates the
         // payload and produces output in `batch_size` chunks.
-        let result = if completed.num_prefixes() == 1 && completed.batches.len() == 1 {
-            vec![self.sort_single_prefix(completed.into_batches())?]
-        } else {
-            self.sort_multiple_prefixes(&completed)?
+        let (sorted_output, rows) = match completed.batches.as_slice() {
+            [batch] if completed.num_prefixes() == 1 => {
+                let sorted = self.sort_single_prefix(batch)?;
+                self.retain(&sorted);
+                self.release(batch);
+                let rows = sorted.num_rows();
+                (SortedOutput::Batch(sorted), rows)
+            }
+            _ => {
+                let indices = self.sort_multiple_prefixes(&completed)?;
+                let rows = indices.len();
+                let output = SortedOutput::Interleave {
+                    batches: completed.into_batches(),
+                    indices,
+                    emitted: 0,
+                };
+                (output, rows)
+            }
         };
+        self.sorted_output = Some(sorted_output);
 
         if let Some(remaining_fetch) = self.fetch {
-            let rows = result.iter().map(RecordBatch::num_rows).sum::<usize>();
             self.fetch = Some(remaining_fetch - rows);
         }
-        Ok(result)
+        Ok(())
     }
 
-    fn sort_single_prefix(
-        &self,
-        completed_batches: Vec<RecordBatch>,
-    ) -> Result<RecordBatch> {
-        // A single prefix may span batches, so concatenate it at most once.
-        let batch = if completed_batches.len() == 1 {
-            completed_batches.into_iter().next().unwrap()
-        } else {
-            concat_batches(&self.schema(), &completed_batches)?
-        };
-
+    fn sort_single_prefix(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         if let Some(suffix_ordering) = &self.suffix_ordering {
-            sort_batch(&batch, suffix_ordering, self.fetch)
+            sort_batch(batch, suffix_ordering, self.fetch)
         } else {
             let row_count = self
                 .fetch
@@ -1144,12 +1239,13 @@ impl PartialSortStream {
         }
     }
 
+    /// Returns the sorted rows as `(batch index, row index)` pairs.
     fn sort_multiple_prefixes(
         &self,
         completed: &CompletedPrefixes,
-    ) -> Result<Vec<RecordBatch>> {
+    ) -> Result<Vec<(usize, usize)>> {
         // Evaluate suffix expressions once per source batch, then sort each
-        // prefix independently and materialize the result with one interleave.
+        // prefix independently.
         let sort_columns_by_batch = completed
             .batches
             .iter()
@@ -1206,23 +1302,7 @@ impl PartialSortStream {
             remaining_fetch -= prefix_fetch;
         }
 
-        let completed_batches = completed.batches.iter().collect::<Vec<_>>();
-        interleave_indices
-            .chunks(self.batch_size)
-            .map(|indices| {
-                if completed.batches[0].num_columns() == 0 {
-                    let options =
-                        RecordBatchOptions::new().with_row_count(Some(indices.len()));
-                    Ok(RecordBatch::try_new_with_options(
-                        self.schema(),
-                        vec![],
-                        &options,
-                    )?)
-                } else {
-                    Ok(interleave_record_batch(&completed_batches, indices)?)
-                }
-            })
-            .collect()
+        Ok(interleave_indices)
     }
 
     fn get_prefix_ranges(&self, batch: &RecordBatch) -> Result<Vec<Range<usize>>> {
@@ -1263,8 +1343,44 @@ enum FallbackSorter {
     TopK(Box<TopK>),
 }
 
-fn batches_memory_size(batches: &[RecordBatch]) -> usize {
-    batches.iter().map(get_record_batch_memory_size).sum()
+/// Sorted prefix groups, returned one output batch at a time.
+enum SortedOutput {
+    /// A single sorted batch
+    Batch(RecordBatch),
+    /// The rows of `batches` in sorted order. Each output batch is only built
+    /// when it is polled, because it can be much larger than its rows: for
+    /// dictionary columns it can contain the dictionary of every input batch.
+    Interleave {
+        batches: Vec<RecordBatch>,
+        /// `(batch index, row index)` of each output row
+        indices: Vec<(usize, usize)>,
+        /// Number of `indices` already returned
+        emitted: usize,
+    },
+}
+
+fn interleave_batches(
+    batches: &[RecordBatch],
+    indices: &[(usize, usize)],
+) -> Result<RecordBatch> {
+    if batches[0].num_columns() == 0 {
+        let options = RecordBatchOptions::new().with_row_count(Some(indices.len()));
+        return Ok(RecordBatch::try_new_with_options(
+            batches[0].schema(),
+            vec![],
+            &options,
+        )?);
+    }
+    let batches = batches.iter().collect::<Vec<_>>();
+    Ok(interleave_record_batch(&batches, indices)?)
+}
+
+/// Size of the values of all dictionaries in `data`, including nested ones.
+fn dictionary_values_size(data: &ArrayData) -> usize {
+    if matches!(data.data_type(), DataType::Dictionary(_, _)) {
+        return data.child_data()[0].get_slice_memory_size().unwrap_or(0);
+    }
+    data.child_data().iter().map(dictionary_values_size).sum()
 }
 
 #[cfg(test)]
@@ -1272,9 +1388,10 @@ mod tests {
     use std::collections::HashMap;
 
     use arrow::array::*;
-    use arrow::compute::SortOptions;
+    use arrow::compute::{SortOptions, concat_batches};
     use arrow::datatypes::*;
     use datafusion_common::test_util::batches_to_string;
+    use datafusion_common::utils::memory::get_record_batch_memory_size;
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use futures::FutureExt;
@@ -2305,6 +2422,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_partial_sort_sliced_input_does_not_fall_back() -> Result<()> {
+        // The input is slices of one large batch, like the output of an
+        // aggregate. The batch must not be charged once per slice.
+        let num_rows = 5000;
+        for rows_per_prefix in [1, 70, num_rows] {
+            let batch = prefix_sorted_batches(1, num_rows, rows_per_prefix).remove(0);
+            // Derived from the sort key, so that the order of ties does not matter.
+            let strings = batch
+                .column(1)
+                .as_primitive::<Int32Type>()
+                .iter()
+                .map(|b| b.map(|b| format!("a string that is not inlined {b}")))
+                .collect::<StringViewArray>();
+            let with_views = RecordBatch::try_from_iter([
+                ("a", Arc::clone(batch.column(0))),
+                ("b", Arc::clone(batch.column(1))),
+                ("c", Arc::new(strings) as ArrayRef),
+            ])?;
+            for batch in [batch, with_views] {
+                let batch_bytes = get_record_batch_memory_size(&batch);
+                let memory_limit = 3 * batch_bytes + 32 * num_rows;
+                let runtime = RuntimeEnvBuilder::new()
+                    .with_memory_limit(memory_limit, 1.0)
+                    .build_arc()?;
+                let task_ctx = Arc::new(
+                    TaskContext::default()
+                        .with_session_config(SessionConfig::new().with_batch_size(100))
+                        .with_runtime(runtime),
+                );
+                let slices = (0..num_rows)
+                    .step_by(100)
+                    .map(|offset| batch.slice(offset, 100))
+                    .collect::<Vec<_>>();
+                let metrics = check_against_full_sort(slices, None, task_ctx).await?;
+                assert_eq!(
+                    fallback_count(&metrics),
+                    0,
+                    "rows_per_prefix={rows_per_prefix} schema={:?}",
+                    batch.schema()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Slices of one batch with columns `a`, `b` and a dictionary column `c`,
+    /// where `a` has a single value.
+    fn sliced_dictionary_batches(
+        num_rows: usize,
+        rows_per_batch: usize,
+        num_values: usize,
+    ) -> Result<Vec<RecordBatch>> {
+        let batch = prefix_sorted_batches(1, num_rows, num_rows).remove(0);
+        let values = (0..num_values)
+            .map(|i| Some(format!("dictionary value {i}")))
+            .collect::<StringArray>();
+        // Derived from the sort key, so that the order of ties does not matter.
+        let keys = batch
+            .column(1)
+            .as_primitive::<Int32Type>()
+            .unary::<_, Int32Type>(|b| b % num_values as i32);
+        let dictionary = DictionaryArray::try_new(keys, Arc::new(values))?;
+        let batch = RecordBatch::try_from_iter([
+            ("a", Arc::clone(batch.column(0))),
+            ("b", Arc::clone(batch.column(1))),
+            ("c", Arc::new(dictionary) as ArrayRef),
+        ])?;
+        Ok((0..num_rows)
+            .step_by(rows_per_batch)
+            .map(|offset| batch.slice(offset, rows_per_batch))
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn test_partial_sort_large_group_with_shared_dictionary() -> Result<()> {
+        // Each output batch contains the dictionary of every input batch, even
+        // though they are all the same. That must be reserved for the one output
+        // batch being built, but the group still fits in the pool.
+        let batches = sliced_dictionary_batches(1000, 100, 1000)?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(600 * 1024, 1.0)
+            .build_arc()?;
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(100))
+                .with_runtime(runtime),
+        );
+        let metrics =
+            check_against_full_sort(batches.clone(), None, Arc::clone(&task_ctx)).await?;
+        assert_eq!(fallback_count(&metrics), 0);
+
+        // What is reserved after a batch is returned covers the next batch.
+        let schema = batches[0].schema();
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let partial_sort = PartialSortExec::new(ordering_a_b(&schema)?, input, 1);
+        let mut stream = partial_sort.execute(0, Arc::clone(&task_ctx))?;
+        let mut num_batches = 0;
+        let mut reserved = usize::MAX;
+        while let Some(batch) = stream.next().await {
+            let batch_bytes = get_record_batch_memory_size(&batch?);
+            assert!(batch_bytes <= reserved, "{batch_bytes} > {reserved}");
+            reserved = task_ctx.runtime_env().memory_pool.reserved();
+            num_batches += 1;
+        }
+        assert_eq!(num_batches, 10);
+        assert_eq!(task_ctx.runtime_env().memory_pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_partial_sort_unique_prefix_does_not_fall_back() -> Result<()> {
         for rows_per_prefix in [1, 3, 10] {
             let batches = prefix_sorted_batches(100, 100, rows_per_prefix);
@@ -2325,7 +2552,10 @@ mod tests {
         // One prefix group that fits while it is read, but not together with
         // its sorted copy once the input ends.
         let batches = prefix_sorted_batches(10, 100, 1000);
-        let total = batches_memory_size(&batches);
+        let total = batches
+            .iter()
+            .map(get_record_batch_memory_size)
+            .sum::<usize>();
         let session_config = SessionConfig::new()
             .with_batch_size(256)
             .with_sort_spill_reservation_bytes(1024);
