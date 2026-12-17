@@ -224,7 +224,11 @@ SELECT a FROM division_test WHERE a / 2::INT = 1::INT ORDER BY a DESC;
 3
 2
 
-# Widening integer casts leave unbounded endpoints unbounded.
+# Widening integer casts leave unbounded endpoints unbounded. Table statistics
+# would provide bounds for `a`.
+statement ok
+SET datafusion.execution.collect_statistics = false;
+
 statement ok
 SET datafusion.explain.physical_plan_only = true;
 
@@ -272,6 +276,9 @@ SET datafusion.execution.target_partitions = 4;
 
 statement ok
 RESET datafusion.explain.physical_plan_only;
+
+statement ok
+RESET datafusion.execution.collect_statistics;
 
 # The Parquet statistics of `a` have equal minimum and maximum, but `a` also holds
 # NULLs that pass the filter, so it is not constant. `c` is not nullable, and is.

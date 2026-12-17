@@ -311,8 +311,8 @@ query TT
 EXPLAIN SELECT CAST(a AS BIGINT) FROM cast_statistics;
 ----
 physical_plan
-01)ProjectionExec: expr=[CAST(a@0 AS Int64) as cast_statistics.a], statistics=[Rows=Exact(2), Bytes=Exact(16), [(Col[0]: Null=Exact(1))]]
-02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(2), Bytes=Exact(176), [(Col[0]: Null=Exact(1))]]
+01)ProjectionExec: expr=[CAST(a@0 AS Int64) as cast_statistics.a], statistics=[Rows=Exact(2), Bytes=Exact(16), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(1)) Null=Exact(1))]]
+02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(2), Bytes=Exact(176), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(1)) Null=Exact(1))]]
 
 # Null checks use the input null count instead of the default selectivity.
 statement ok
@@ -323,14 +323,14 @@ EXPLAIN SELECT a FROM null_check_statistics WHERE a IS NULL;
 ----
 physical_plan
 01)FilterExec: a@0 IS NULL, statistics=[Rows=Exact(2), Bytes=Inexact(77), [(Col[0]: Null=Exact(2) Distinct=Exact(0))]]
-02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(192), [(Col[0]: Null=Exact(2))]]
+02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(192), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(3)) Null=Exact(2))]]
 
 query TT
 EXPLAIN SELECT a FROM null_check_statistics WHERE a IS NOT NULL;
 ----
 physical_plan
-01)FilterExec: a@0 IS NOT NULL, statistics=[Rows=Exact(3), Bytes=Inexact(116), [(Col[0]: Null=Exact(0))]]
-02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(192), [(Col[0]: Null=Exact(2))]]
+01)FilterExec: a@0 IS NOT NULL, statistics=[Rows=Exact(3), Bytes=Inexact(116), [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(3)) Null=Exact(0))]]
+02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(192), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(3)) Null=Exact(2))]]
 
 query II
 SELECT COUNT(*), COUNT(a) FROM null_check_statistics WHERE a IS NULL;
@@ -363,11 +363,11 @@ query TT
 EXPLAIN SELECT t.a FROM null_check_statistics t LEFT JOIN null_check_join j ON t.a = j.a WHERE j.a IS NULL;
 ----
 physical_plan
-01)FilterExec: a@1 IS NULL, projection=[a@0], statistics=[Rows=Inexact(4), Bytes=Absent, [(Col[0]: Null=Inexact(2))]]
-02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, statistics=[Rows=Inexact(5), Bytes=Absent, [(Col[0]: Null=Inexact(2)),(Col[1]: Null=Inexact(4))]]
-03)----HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@0, a@0)], projection=[a@1, a@0], statistics=[Rows=Inexact(5), Bytes=Absent, [(Col[0]: Null=Inexact(2)),(Col[1]: Null=Inexact(4))]]
-04)------DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(1), Bytes=Exact(112), [(Col[0]: Null=Exact(0))]]
-05)------DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(192), [(Col[0]: Null=Exact(2))]]
+01)FilterExec: a@1 IS NULL, projection=[a@0], statistics=[Rows=Inexact(4), Bytes=Absent, [(Col[0]: Min=Inexact(Int32(1)) Max=Inexact(Int32(3)) Null=Inexact(2))]]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, statistics=[Rows=Inexact(5), Bytes=Absent, [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(3)) Null=Inexact(2)),(Col[1]: Min=Exact(Int32(1)) Max=Exact(Int32(1)) Null=Inexact(4))]]
+03)----HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@0, a@0)], projection=[a@1, a@0], statistics=[Rows=Inexact(5), Bytes=Absent, [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(3)) Null=Inexact(2)),(Col[1]: Min=Exact(Int32(1)) Max=Exact(Int32(1)) Null=Inexact(4))]]
+04)------DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(1), Bytes=Exact(112), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(1)) Null=Exact(0))]]
+05)------DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(192), [(Col[0]: Min=Exact(Int32(1)) Max=Exact(Int32(3)) Null=Exact(2))]]
 
 # A TopK that preserves partitioning keeps up to `fetch` rows from each of its
 # partitions, so its estimate must count all of them, while the merge above it
@@ -382,13 +382,13 @@ query TT
 EXPLAIN SELECT k, sum(v) AS s FROM topk_statistics GROUP BY k ORDER BY s DESC LIMIT 10;
 ----
 physical_plan
-01)SortPreservingMergeExec: [s@1 DESC], fetch=10, statistics=[Rows=Inexact(10), Bytes=Inexact(160), [(Col[0]: Null=Inexact(0)),(Col[1]:)]]
-02)--ProjectionExec: expr=[k@0 as k, sum(topk_statistics.v)@1 as s], statistics=[Rows=Inexact(40), Bytes=Inexact(640), [(Col[0]: Null=Inexact(0)),(Col[1]:)]]
-03)----SortExec: TopK(fetch=10), expr=[sum(topk_statistics.v)@1 DESC], preserve_partitioning=[true], statistics=[Rows=Inexact(40), Bytes=Inexact(2949), [(Col[0]: Null=Inexact(0)),(Col[1]:)]]
-04)------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(topk_statistics.v)], statistics=[Rows=Inexact(1000), Bytes=Inexact(73728), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
-05)--------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4, statistics=[Rows=Inexact(1000), Bytes=Inexact(73728), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
-06)----------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(topk_statistics.v)], statistics=[Rows=Inexact(1000), Bytes=Inexact(73728), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
-07)------------DataSourceExec: partitions=4, partition_sizes=[1, 0, 0, 0], statistics=[Rows=Exact(1000), Bytes=Exact(73728), [(Col[0]: Null=Exact(0)),(Col[1]: Null=Exact(0))]]
+01)SortPreservingMergeExec: [s@1 DESC], fetch=10, statistics=[Rows=Inexact(10), Bytes=Inexact(160), [(Col[0]: Min=Inexact(Int64(0)) Max=Inexact(Int64(99)) Null=Inexact(0)),(Col[1]:)]]
+02)--ProjectionExec: expr=[k@0 as k, sum(topk_statistics.v)@1 as s], statistics=[Rows=Inexact(40), Bytes=Inexact(640), [(Col[0]: Min=Inexact(Int64(0)) Max=Inexact(Int64(99)) Null=Inexact(0)),(Col[1]:)]]
+03)----SortExec: TopK(fetch=10), expr=[sum(topk_statistics.v)@1 DESC], preserve_partitioning=[true], statistics=[Rows=Inexact(40), Bytes=Inexact(2949), [(Col[0]: Min=Inexact(Int64(0)) Max=Inexact(Int64(99)) Null=Inexact(0)),(Col[1]:)]]
+04)------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(topk_statistics.v)], statistics=[Rows=Inexact(100), Bytes=Inexact(7373), [(Col[0]: Min=Exact(Int64(0)) Max=Exact(Int64(99)) Null=Exact(0)),(Col[1]:)]]
+05)--------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4, statistics=[Rows=Inexact(1000), Bytes=Inexact(73728), [(Col[0]: Min=Exact(Int64(0)) Max=Exact(Int64(99)) Null=Exact(0)),(Col[1]:)]]
+06)----------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(topk_statistics.v)], statistics=[Rows=Inexact(1000), Bytes=Inexact(73728), [(Col[0]: Min=Exact(Int64(0)) Max=Exact(Int64(99)) Null=Exact(0)),(Col[1]:)]]
+07)------------DataSourceExec: partitions=4, partition_sizes=[1, 0, 0, 0], statistics=[Rows=Exact(1000), Bytes=Exact(73728), [(Col[0]: Min=Exact(Int64(0)) Max=Exact(Int64(99)) Null=Exact(0)),(Col[1]: Min=Exact(Int64(1)) Max=Exact(Int64(1000)) Null=Exact(0))]]
 
 statement ok
 DROP TABLE topk_statistics;

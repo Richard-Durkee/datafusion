@@ -16,6 +16,8 @@
 //! to get the list of files to process.
 
 pub mod boundary_stream;
+#[doc(hidden)]
+pub mod column_bounds;
 pub mod decoder;
 pub mod display;
 pub mod file;

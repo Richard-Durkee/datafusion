@@ -10,11 +10,13 @@ use std::ops::Deref;
 use std::slice::from_ref;
 use std::sync::Arc;
 
+use crate::column_bounds::{ColumnBoundsCache, ScanColumnBounds};
 use crate::sink::DataSink;
 use crate::source::{DataSource, DataSourceExec};
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{Schema, SchemaRef};
+use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
     Result, ScalarValue, assert_or_internal_err, plan_err, project_schema,
@@ -41,7 +43,7 @@ use itertools::Itertools;
 use tokio::sync::RwLock;
 
 /// Data source configuration for reading in-memory batches of data
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MemorySourceConfig {
     /// The partitions to query.
     ///
@@ -60,6 +62,24 @@ pub struct MemorySourceConfig {
     /// The maximum number of records to read from this plan. If `None`,
     /// all records after filtering are returned.
     fetch: Option<usize>,
+    /// Set by a table that owns the batches, to report the minimum and maximum
+    /// of each column as statistics
+    column_bounds: Option<ScanColumnBounds>,
+}
+
+/// Leaves out the bounds, which are cached for planning and not part of the plan.
+impl Debug for MemorySourceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemorySourceConfig")
+            .field("partitions", &self.partitions)
+            .field("schema", &self.schema)
+            .field("projected_schema", &self.projected_schema)
+            .field("projection", &self.projection)
+            .field("sort_information", &self.sort_information)
+            .field("show_sizes", &self.show_sizes)
+            .field("fetch", &self.fetch)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DataSource for MemorySourceConfig {
@@ -159,11 +179,16 @@ impl DataSource for MemorySourceConfig {
         };
 
         if let Some(repartitioned) = maybe_repartitioned {
-            Ok(Some(Arc::new(Self::try_new(
+            let mut source = Self::try_new(
                 &repartitioned,
                 self.original_schema(),
                 self.projection.clone(),
-            )?)))
+            )?;
+            source.column_bounds = self
+                .column_bounds
+                .as_ref()
+                .map(ScanColumnBounds::repartitioned);
+            Ok(Some(Arc::new(source)))
         } else {
             Ok(None)
         }
@@ -185,26 +210,42 @@ impl DataSource for MemorySourceConfig {
     }
 
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
-        if let Some(partition) = partition {
-            // Compute statistics for a specific partition
-            if let Some(batches) = self.partitions.get(partition) {
-                Ok(Arc::new(common::compute_record_batch_statistics(
-                    from_ref(batches),
-                    &self.schema,
-                    self.projection.clone(),
-                )))
-            } else {
+        let batches = match partition {
+            Some(partition) => match self.partitions.get(partition) {
+                Some(batches) => from_ref(batches),
                 // Invalid partition index
-                Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)))
+                None => {
+                    return Ok(Arc::new(Statistics::new_unknown(&self.projected_schema)));
+                }
+            },
+            None => self.partitions.as_slice(),
+        };
+        let mut statistics = common::compute_record_batch_statistics(
+            batches,
+            &self.schema,
+            self.projection.clone(),
+        );
+        if let Some(bounds) = &self.column_bounds {
+            // The rows returned under a fetch need not include the extremes, but
+            // still lie between them. A filter above the scan may have used that
+            // range to drop a sort, and it computes its properties again when a
+            // fetch is pushed down here, so the range must stay.
+            let precision = match self.fetch {
+                Some(_) => Precision::Inexact,
+                None => Precision::Exact,
+            };
+            for (i, column) in statistics.column_statistics.iter_mut().enumerate() {
+                let col = self.projection.as_ref().map_or(i, |p| p[i]);
+                let data_type = self.schema.field(col).data_type();
+                if let Some((min, max)) =
+                    bounds.column_bounds(partition, batches, col, data_type)
+                {
+                    column.min_value = precision(min);
+                    column.max_value = precision(max);
+                }
             }
-        } else {
-            // Compute statistics across all partitions
-            Ok(Arc::new(common::compute_record_batch_statistics(
-                &self.partitions,
-                &self.schema,
-                self.projection.clone(),
-            )))
         }
+        Ok(Arc::new(statistics))
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn DataSource>> {
@@ -282,6 +323,8 @@ impl DataSource for MemorySourceConfig {
             sort_information,
             show_sizes,
             fetch,
+            // The decoded node does without minimum and maximum statistics.
+            column_bounds: _,
         } = self;
 
         let proto_partitions = source_partitions
@@ -340,6 +383,7 @@ impl MemorySourceConfig {
             sort_information: vec![],
             show_sizes: true,
             fetch: None,
+            column_bounds: None,
         })
     }
 
@@ -442,6 +486,7 @@ impl MemorySourceConfig {
             sort_information: vec![],
             show_sizes: true,
             fetch: None,
+            column_bounds: None,
         };
         Ok(DataSourceExec::from_data_source(source))
     }
@@ -455,6 +500,20 @@ impl MemorySourceConfig {
     /// Set `show_sizes` to determine whether to display partition sizes
     pub fn with_show_sizes(mut self, show_sizes: bool) -> Self {
         self.show_sizes = show_sizes;
+        self
+    }
+
+    /// Report the minimum and maximum of each column as statistics, kept in
+    /// `cache` so that they are computed once rather than by every query.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_column_bounds_cache(mut self, cache: Arc<ColumnBoundsCache>) -> Self {
+        self.column_bounds = Some(ScanColumnBounds::new(cache));
         self
     }
 
@@ -1212,6 +1271,77 @@ mod tests {
 
     fn schema() -> SchemaRef {
         batch(1).schema()
+    }
+
+    #[test]
+    fn column_bounds_follow_the_source() -> Result<()> {
+        let batch = |a: Vec<i32>, b: Vec<i64>| {
+            let a: ArrayRef = Arc::new(Int32Array::from(a));
+            let b: ArrayRef = Arc::new(Int64Array::from(b));
+            RecordBatch::try_from_iter(vec![("a", a), ("b", b)]).unwrap()
+        };
+        let partitions = vec![vec![
+            batch(vec![1, 2], vec![10, 20]),
+            batch(vec![3, 4], vec![30, 40]),
+        ]];
+        let bounds = |source: &dyn DataSource, partition| -> Result<Vec<_>> {
+            let statistics = source.partition_statistics(partition)?;
+            Ok(statistics
+                .column_statistics
+                .iter()
+                .map(|c| (c.min_value.clone(), c.max_value.clone()))
+                .collect())
+        };
+        let a = |min: i32, max: i32| {
+            (
+                Precision::Exact(ScalarValue::from(min)),
+                Precision::Exact(ScalarValue::from(max)),
+            )
+        };
+        let b = |min: i64, max: i64| {
+            (
+                Precision::Exact(ScalarValue::from(min)),
+                Precision::Exact(ScalarValue::from(max)),
+            )
+        };
+        let absent = (Precision::Absent, Precision::Absent);
+
+        let source = MemorySourceConfig::try_new(
+            &partitions,
+            partitions[0][0].schema(),
+            Some(vec![1, 0, 1]),
+        )?;
+        assert_eq!(bounds(&source, None)?, vec![absent; 3]);
+
+        let source = source.with_column_bounds_cache(Arc::default());
+        let expected = vec![b(10, 40), a(1, 4), b(10, 40)];
+        assert_eq!(bounds(&source, None)?, expected);
+        assert_eq!(bounds(&source, Some(0))?, expected);
+
+        // The bounds of the one old partition are not those of a new one
+        let split = source.repartitioned(2, usize::MAX, None)?.unwrap();
+        assert_eq!(bounds(split.as_ref(), None)?, expected);
+        let mut halves = vec![
+            bounds(split.as_ref(), Some(0))?,
+            bounds(split.as_ref(), Some(1))?,
+        ];
+        halves.sort_by_key(|half| format!("{half:?}"));
+        assert_eq!(
+            halves,
+            vec![
+                vec![b(10, 20), a(1, 2), b(10, 20)],
+                vec![b(30, 40), a(3, 4), b(30, 40)]
+            ]
+        );
+
+        // The rows kept by a fetch need not include the extremes
+        let limited = source.with_fetch(Some(1)).unwrap();
+        let estimates: Vec<_> = expected
+            .into_iter()
+            .map(|(min, max)| (min.to_inexact(), max.to_inexact()))
+            .collect();
+        assert_eq!(bounds(limited.as_ref(), None)?, estimates);
+        Ok(())
     }
 
     fn memorysrcconfig_no_partitions(

@@ -5285,11 +5285,11 @@ LEFT ANTI JOIN t2 ON k1 = k2
 WHERE k1 < 0
 ----
 physical_plan
-01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(k2@0, k1@0)]
-02)--FilterExec: k2@0 < 0
-03)----DataSourceExec: partitions=1, partition_sizes=[0]
-04)--FilterExec: k1@0 < 0
-05)----DataSourceExec: partitions=1, partition_sizes=[10000]
+01)HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(k1@0, k2@0)]
+02)--FilterExec: k1@0 < 0
+03)----DataSourceExec: partitions=1, partition_sizes=[10000]
+04)--FilterExec: k2@0 < 0
+05)----DataSourceExec: partitions=1, partition_sizes=[0]
 
 query II
 SELECT *

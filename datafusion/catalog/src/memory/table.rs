@@ -22,6 +22,7 @@ use datafusion_common::{
     Constraints, DFSchema, SchemaExt, internal_datafusion_err, internal_err,
     not_impl_err, plan_err,
 };
+use datafusion_datasource::column_bounds::ColumnBoundsCache;
 use datafusion_datasource::memory::{MemSink, MemorySourceConfig};
 use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::source::DataSourceExec;
@@ -70,6 +71,7 @@ pub struct MemTable {
     /// Optional pre-known sort order(s). Must be `SortExpr`s.
     /// inserting data into this table removes the order
     pub sort_order: Arc<Mutex<Vec<Vec<SortExpr>>>>,
+    column_bounds: Arc<ColumnBoundsCache>,
 }
 
 impl MemTable {
@@ -103,6 +105,7 @@ impl MemTable {
             constraints: Constraints::default(),
             column_defaults: HashMap::new(),
             sort_order: Arc::new(Mutex::new(vec![])),
+            column_bounds: Arc::default(),
         })
     }
 
@@ -301,6 +304,9 @@ impl MemTable {
 
         let show_sizes = state.config_options().explain.show_sizes;
         source = source.with_show_sizes(show_sizes);
+        if state.config_options().execution.collect_statistics {
+            source = source.with_column_bounds_cache(Arc::clone(&self.column_bounds));
+        }
 
         // add sort information if present
         let sort_order = self.sort_order.lock();

@@ -561,10 +561,10 @@ query TT
 EXPLAIN WITH c AS MATERIALIZED (SELECT k FROM small) SELECT k + 1 FROM c
 ----
 physical_plan
-01)MaterializedCteExec: name=c, statistics=[Rows=Exact(5), Bytes=Exact(40), [(Col[0]:)]]
-02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Null=Exact(0))]]
-03)--ProjectionExec: expr=[k@0 + 1 as c.k + Int64(1)], statistics=[Rows=Exact(5), Bytes=Exact(40), [(Col[0]:)]]
-04)----MaterializedCteScanExec: name=c, statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Null=Exact(0))]]
+01)MaterializedCteExec: name=c, statistics=[Rows=Exact(5), Bytes=Exact(40), [(Col[0]: Min=Inexact(Int64(2)) Max=Inexact(Int64(6)))]]
+02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(5)) Null=Exact(0))]]
+03)--ProjectionExec: expr=[k@0 + 1 as c.k + Int64(1)], statistics=[Rows=Exact(5), Bytes=Exact(40), [(Col[0]: Min=Inexact(Int64(2)) Max=Inexact(Int64(6)))]]
+04)----MaterializedCteScanExec: name=c, statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(5)) Null=Exact(0))]]
 
 # The scan also has the column statistics of the body. The filter of the body
 # gives `k` a max of 3. The outer filter uses this max to bound `k` to [3, 3],
@@ -574,11 +574,11 @@ EXPLAIN WITH c AS MATERIALIZED (SELECT k FROM small WHERE k <= 3)
 SELECT k FROM c WHERE k > 2
 ----
 physical_plan
-01)MaterializedCteExec: name=c, statistics=[Rows=Inexact(1), Bytes=Inexact(2626), [(Col[0]: Min=Exact(Int64(3)) Max=Exact(Int64(3)) Null=Exact(0) Distinct=Inexact(1))]]
-02)--FilterExec: k@0 <= 3, statistics=[Rows=Inexact(1), Bytes=Inexact(13127), [(Col[0]: Max=Inexact(Int64(3)) Null=Exact(0))]]
-03)----DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Null=Exact(0))]]
-04)--FilterExec: k@0 > 2, statistics=[Rows=Inexact(1), Bytes=Inexact(2626), [(Col[0]: Min=Exact(Int64(3)) Max=Exact(Int64(3)) Null=Exact(0) Distinct=Inexact(1))]]
-05)----MaterializedCteScanExec: name=c, statistics=[Rows=Inexact(1), Bytes=Inexact(13127), [(Col[0]: Max=Inexact(Int64(3)) Null=Exact(0))]]
+01)MaterializedCteExec: name=c, statistics=[Rows=Inexact(1), Bytes=Inexact(13127), [(Col[0]: Min=Exact(Int64(3)) Max=Exact(Int64(3)) Null=Exact(0) Distinct=Inexact(1))]]
+02)--FilterExec: k@0 <= 3, statistics=[Rows=Inexact(3), Bytes=Inexact(39380), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Exact(0))]]
+03)----DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(5)) Null=Exact(0))]]
+04)--FilterExec: k@0 > 2, statistics=[Rows=Inexact(1), Bytes=Inexact(13127), [(Col[0]: Min=Exact(Int64(3)) Max=Exact(Int64(3)) Null=Exact(0) Distinct=Inexact(1))]]
+05)----MaterializedCteScanExec: name=c, statistics=[Rows=Inexact(3), Bytes=Inexact(39380), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Exact(0))]]
 
 query TT
 EXPLAIN WITH c AS NOT MATERIALIZED (SELECT k FROM small WHERE k <= 3)
@@ -586,7 +586,7 @@ SELECT k FROM c WHERE k > 2
 ----
 physical_plan
 01)FilterExec: k@0 <= 3 AND k@0 > 2, statistics=[Rows=Inexact(1), Bytes=Inexact(13127), [(Col[0]: Min=Exact(Int64(3)) Max=Exact(Int64(3)) Null=Exact(0) Distinct=Inexact(1))]]
-02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Null=Exact(0))]]
+02)--DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(5), Bytes=Exact(65632), [(Col[0]: Min=Exact(Int64(1)) Max=Exact(Int64(5)) Null=Exact(0))]]
 
 statement ok
 RESET datafusion.explain.show_statistics
@@ -1297,7 +1297,7 @@ SELECT x.a, x.b, w.e FROM x JOIN w ON x.a = w.a
 # A reference in an uncorrelated scalar subquery and in an IN subquery.
 query TT
 EXPLAIN WITH w AS MATERIALIZED (SELECT * FROM wide)
-SELECT a, (SELECT max(d) FROM w) FROM w WHERE b IN (SELECT b FROM w WHERE c > 100)
+SELECT a, (SELECT sum(d) FROM w) FROM w WHERE b IN (SELECT b FROM w WHERE c > 100)
 ----
 logical_plan
 01)MaterializedCte: name=w
@@ -1305,7 +1305,7 @@ logical_plan
 03)----TableScan: wide projection=[a, b, c, d]
 04)--Projection: w.a, (<subquery>)
 05)----Subquery:
-06)------Aggregate: groupBy=[[]], aggr=[[max(w.d)]]
+06)------Aggregate: groupBy=[[]], aggr=[[sum(CAST(w.d AS Int64))]]
 07)--------MaterializedCteScan: name=w projection=[d]
 08)----LeftSemi Join: w.b = __correlated_sq_1.b
 09)------MaterializedCteScan: name=w projection=[a, b]
@@ -1317,23 +1317,23 @@ physical_plan
 01)ScalarSubqueryExec: subqueries=1
 02)--MaterializedCteExec: name=w
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
-04)----ProjectionExec: expr=[a@0 as a, scalar_subquery(<pending>) as max(w.d)]
+04)----ProjectionExec: expr=[a@0 as a, scalar_subquery(<pending>) as sum(w.d)]
 05)------HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(b@0, b@1)], projection=[a@0]
 06)--------CoalescePartitionsExec
 07)----------FilterExec: c@1 > 100, projection=[b@0]
 08)------------MaterializedCteScanExec: name=w, projection=[b, c]
 09)--------MaterializedCteScanExec: name=w, projection=[a, b]
-10)--AggregateExec: mode=Final, gby=[], aggr=[max(w.d)]
+10)--AggregateExec: mode=Final, gby=[], aggr=[sum(w.d)]
 11)----CoalescePartitionsExec
-12)------AggregateExec: mode=Partial, gby=[], aggr=[max(w.d)]
+12)------AggregateExec: mode=Partial, gby=[], aggr=[sum(w.d)]
 13)--------MaterializedCteScanExec: name=w, projection=[d]
 
 query II rowsort
 WITH w AS MATERIALIZED (SELECT * FROM wide)
-SELECT a, (SELECT max(d) FROM w) FROM w WHERE b IN (SELECT b FROM w WHERE c > 100)
+SELECT a, (SELECT sum(d) FROM w) FROM w WHERE b IN (SELECT b FROM w WHERE c > 100)
 ----
-2 3000
-3 3000
+2 6000
+3 6000
 
 # A reference in a correlated subquery.
 query II rowsort

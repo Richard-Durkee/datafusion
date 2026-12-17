@@ -2865,11 +2865,10 @@ physical_plan
 02)--ProjectionExec: expr=[scalar_subquery(<pending>) as max(sq_values.v) + min(sq_values.v)]
 03)----PlaceholderRowExec
 04)--ScalarSubqueryExec: subqueries=1
-05)----ProjectionExec: expr=[max(sq_values.v)@0 + scalar_subquery(<pending>) as max(sq_values.v) + min(sq_values.v)]
-06)------AggregateExec: mode=Single, gby=[], aggr=[max(sq_values.v)]
-07)--------DataSourceExec: partitions=1, partition_sizes=[1]
-08)----AggregateExec: mode=Single, gby=[], aggr=[min(sq_values.v)]
-09)------DataSourceExec: partitions=1, partition_sizes=[1]
+05)----ProjectionExec: expr=[3 + scalar_subquery(<pending>) as max(sq_values.v) + min(sq_values.v)]
+06)------PlaceholderRowExec
+07)----ProjectionExec: expr=[1 as min(sq_values.v)]
+08)------PlaceholderRowExec
 
 # CTE as source inside uncorrelated scalar subquery
 query I
@@ -2903,8 +2902,8 @@ physical_plan
 02)--ProjectionExec: expr=[__common_expr_1@0 + __common_expr_1@0 as doubled]
 03)----ProjectionExec: expr=[scalar_subquery(<pending>) as __common_expr_1]
 04)------PlaceholderRowExec
-05)--AggregateExec: mode=Single, gby=[], aggr=[max(sq_values.v)]
-06)----DataSourceExec: partitions=1, partition_sizes=[1]
+05)--ProjectionExec: expr=[3 as max(sq_values.v)]
+06)----PlaceholderRowExec
 
 statement ok
 RESET datafusion.explain.logical_plan_only;
@@ -4763,16 +4762,10 @@ physical_plan
 07)------ProjectionExec: expr=[scalar_subquery(<pending>) as m]
 08)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 09)----------DataSourceExec: partitions=1, partition_sizes=[2]
-10)--AggregateExec: mode=Final, gby=[], aggr=[max(t26572.a)]
-11)----CoalescePartitionsExec
-12)------AggregateExec: mode=Partial, gby=[], aggr=[max(t26572.a)]
-13)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-14)----------DataSourceExec: partitions=1, partition_sizes=[2]
-15)--AggregateExec: mode=Final, gby=[], aggr=[min(t26572.a)]
-16)----CoalescePartitionsExec
-17)------AggregateExec: mode=Partial, gby=[], aggr=[min(t26572.a)]
-18)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-19)----------DataSourceExec: partitions=1, partition_sizes=[2]
+10)--ProjectionExec: expr=[2 as max(t26572.a)]
+11)----PlaceholderRowExec
+12)--ProjectionExec: expr=[1 as min(t26572.a)]
+13)----PlaceholderRowExec
 
 query I
 SELECT m FROM (
