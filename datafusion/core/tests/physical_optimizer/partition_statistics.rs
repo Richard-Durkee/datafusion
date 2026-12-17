@@ -390,27 +390,16 @@ mod test {
             Arc::new(FilterExec::try_new(predicate, scan)?);
         let full_statistics =
             StatisticsContext::new().compute(filter.as_ref(), &StatisticsArgs::new())?;
+        let empty_estimate = ColumnStatistics {
+            null_count: Precision::Inexact(0),
+            distinct_count: Precision::Inexact(0),
+            byte_size: Precision::Inexact(0),
+            ..Default::default()
+        };
         let expected_full_statistic = Statistics {
             num_rows: Precision::Inexact(0),
             total_byte_size: Precision::Inexact(0),
-            column_statistics: vec![
-                ColumnStatistics {
-                    null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Int32(None)),
-                    min_value: Precision::Exact(ScalarValue::Int32(None)),
-                    sum_value: Precision::Exact(ScalarValue::Int32(None)),
-                    distinct_count: Precision::Exact(0),
-                    byte_size: Precision::Exact(0),
-                },
-                ColumnStatistics {
-                    null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Date32(None)),
-                    min_value: Precision::Exact(ScalarValue::Date32(None)),
-                    sum_value: Precision::Exact(ScalarValue::Date32(None)),
-                    distinct_count: Precision::Exact(0),
-                    byte_size: Precision::Exact(0),
-                },
-            ],
+            column_statistics: vec![empty_estimate.clone(), empty_estimate.clone()],
         };
         assert_eq!(*full_statistics, expected_full_statistic);
 
@@ -426,24 +415,7 @@ mod test {
         let expected_partition_statistic = Statistics {
             num_rows: Precision::Inexact(0),
             total_byte_size: Precision::Inexact(0),
-            column_statistics: vec![
-                ColumnStatistics {
-                    null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Int32(None)),
-                    min_value: Precision::Exact(ScalarValue::Int32(None)),
-                    sum_value: Precision::Exact(ScalarValue::Int32(None)),
-                    distinct_count: Precision::Exact(0),
-                    byte_size: Precision::Exact(0),
-                },
-                ColumnStatistics {
-                    null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(ScalarValue::Date32(None)),
-                    min_value: Precision::Exact(ScalarValue::Date32(None)),
-                    sum_value: Precision::Exact(ScalarValue::Date32(None)),
-                    distinct_count: Precision::Exact(0),
-                    byte_size: Precision::Exact(0),
-                },
-            ],
+            column_statistics: vec![empty_estimate.clone(), empty_estimate.clone()],
         };
         assert_eq!(*statistics[0], expected_partition_statistic);
         assert_eq!(*statistics[1], expected_partition_statistic);
