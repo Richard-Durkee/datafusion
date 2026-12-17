@@ -533,6 +533,25 @@ DROP TABLE part;
 statement ok
 SET datafusion.execution.target_partitions = 4;
 
+# No value of `a` fits in the type it is cast to. The filter on `kind` keeps no rows,
+# so the cast does not fail.
+query I
+COPY (SELECT * FROM (VALUES ('a', 4294967295, 1), ('z', 4294967296, 5)) AS v(kind, a, b))
+TO 'test_files/scratch/parquet_statistics/out_of_range_cast.parquet' STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE out_of_range_cast STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_statistics/out_of_range_cast.parquet';
+
+query TII
+SELECT * FROM out_of_range_cast WHERE kind = 'm' AND b = CAST(a AS INT);
+----
+
+statement ok
+DROP TABLE out_of_range_cast;
+
 # Config reset
 statement ok
 RESET datafusion.execution.collect_statistics;

@@ -677,9 +677,10 @@ impl PhysicalExpr for CastExpr {
         if !can_propagate_cast_constraints(&source_type, target_type) {
             return Ok(Some(vec![]));
         }
-        Ok(Some(vec![
-            interval.cast_to(&source_type, &DEFAULT_SAFE_CAST_OPTIONS)?,
-        ]))
+        let propagated = interval.cast_to(&source_type, &DEFAULT_SAFE_CAST_OPTIONS)?;
+        Ok(children[0]
+            .intersect(propagated)?
+            .map(|interval| vec![interval]))
     }
 
     /// Propagate ordering only for supported order-preserving conversions.
@@ -974,6 +975,28 @@ mod tests {
                 expr.propagate_constraints(&output, &[&input])?,
                 Some(expected),
                 "{source} -> {target}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_propagated_constraint_stays_within_input_range() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("x", Int64, true)]);
+        let expr = CastExpr::new(col("x", &schema)?, Int32, None);
+        let output = Interval::make(Some(8_i32), Some(100))?;
+        for (input, expected) in [
+            ((0, 10), Some((8, 10))),
+            ((9, 10), Some((9, 10))),
+            // No value of the input is cast to one in the output range
+            ((1 << 32, (1 << 32) + 1), None),
+        ] {
+            let interval =
+                |(lower, upper)| Interval::make::<i64>(Some(lower), Some(upper));
+            let expected = expected.map(interval).transpose()?.map(|i| vec![i]);
+            assert_eq!(
+                expr.propagate_constraints(&output, &[&interval(input)?])?,
+                expected
             );
         }
         Ok(())
