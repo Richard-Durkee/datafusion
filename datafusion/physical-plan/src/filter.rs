@@ -1924,7 +1924,16 @@ fn collect_new_statistics(
                 },
             )| {
                 let Some(interval) = interval else {
-                    // If the interval is `None`, we can say that there are no rows.
+                    // The analysis expects no rows, but that is an estimate, e.g. it
+                    // orders -0.0 before 0.0 while the filter treats them as equal.
+                    if filtered_num_rows != Precision::Exact(0) {
+                        return ColumnStatistics {
+                            null_count: Precision::Inexact(0),
+                            distinct_count: Precision::Inexact(0),
+                            byte_size: Precision::Inexact(0),
+                            ..Default::default()
+                        };
+                    }
                     // Use a typed null to preserve the column's data type, so that
                     // downstream interval analysis can still intersect intervals
                     // of the same type.
@@ -3169,28 +3178,17 @@ mod tests {
         let statistics =
             StatisticsContext::new().compute(filter.as_ref(), &StatisticsArgs::new())?;
 
+        let empty_estimate = ColumnStatistics {
+            null_count: Precision::Inexact(0),
+            distinct_count: Precision::Inexact(0),
+            byte_size: Precision::Inexact(0),
+            ..Default::default()
+        };
         assert_eq!(statistics.num_rows, Precision::Inexact(0));
         assert_eq!(statistics.total_byte_size, Precision::Inexact(0));
         assert_eq!(
             statistics.column_statistics,
-            vec![
-                ColumnStatistics {
-                    min_value: Precision::Exact(ScalarValue::Int32(None)),
-                    max_value: Precision::Exact(ScalarValue::Int32(None)),
-                    sum_value: Precision::Exact(ScalarValue::Int32(None)),
-                    distinct_count: Precision::Exact(0),
-                    null_count: Precision::Exact(0),
-                    byte_size: Precision::Exact(0),
-                },
-                ColumnStatistics {
-                    min_value: Precision::Exact(ScalarValue::Int32(None)),
-                    max_value: Precision::Exact(ScalarValue::Int32(None)),
-                    sum_value: Precision::Exact(ScalarValue::Int32(None)),
-                    distinct_count: Precision::Exact(0),
-                    null_count: Precision::Exact(0),
-                    byte_size: Precision::Exact(0),
-                },
-            ]
+            vec![empty_estimate.clone(), empty_estimate]
         );
 
         Ok(())

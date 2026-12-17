@@ -362,3 +362,35 @@ FROM nested_zeros ORDER BY id;
 
 statement ok
 DROP TABLE nested_zeros;
+
+# The maximum of `x` is -0.0, so the statistics estimate that `x >= 0` keeps no rows.
+# It keeps two, because -0.0 = 0.0, so the statistics must not decide any result.
+query I
+COPY (SELECT * FROM (VALUES (-5.0::double, 1), (-(0.0::double), 100), (-(0.0::double), 7)) AS v(x, y))
+TO 'test_files/scratch/negative_zero/max_negative_zero.parquet' STORED AS PARQUET;
+----
+3
+
+statement ok
+CREATE EXTERNAL TABLE max_negative_zero STORED AS PARQUET
+LOCATION 'test_files/scratch/negative_zero/max_negative_zero.parquet';
+
+query II
+SELECT count(DISTINCT x), count(DISTINCT y) FROM max_negative_zero WHERE x >= 0;
+----
+1 2
+
+# `y` is not constant above the union. The window keeps the outer filter there.
+query I
+SELECT y FROM (
+  SELECT y, row_number() OVER () AS r FROM (
+    SELECT y FROM max_negative_zero WHERE x >= 0 UNION ALL SELECT 5
+  )
+) WHERE y >= 5 AND r > 0 ORDER BY y;
+----
+5
+7
+100
+
+statement ok
+DROP TABLE max_negative_zero;
