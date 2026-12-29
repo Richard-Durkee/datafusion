@@ -163,6 +163,9 @@ struct SessionStateInner {
     optimizer: Optimizer,
     /// Responsible for optimizing a physical execution plan
     physical_optimizers: PhysicalOptimizer,
+    /// Turns SQL statements into logical plans
+    #[cfg(feature = "sql")]
+    statement_planner: Arc<dyn StatementPlanner>,
     /// Responsible for planning `LogicalPlan`s, and `ExecutionPlan`
     query_planner: Arc<dyn QueryPlanner + Send + Sync>,
     /// Collection of catalogs containing schemas and ultimately TableProviders
@@ -264,6 +267,8 @@ impl Debug for SessionState {
         #[cfg(feature = "sql")]
         let ret = ret.field("sql_dialect", &self.inner.sql_dialect);
 
+        #[cfg(feature = "sql")]
+        let ret = ret.field("statement_planner", &self.inner.statement_planner);
         ret.field("query_planners", &self.inner.query_planner)
             .field("analyzer", &self.inner.analyzer)
             .field("optimizer", &self.inner.optimizer)
@@ -690,32 +695,17 @@ impl SessionState {
     }
 
     /// Convert an AST Statement into a LogicalPlan
+    ///
+    /// This calls the session's [`StatementPlanner`].
     #[cfg(feature = "sql")]
     pub async fn statement_to_plan(
         &self,
         statement: Statement,
     ) -> datafusion_common::Result<LogicalPlan> {
-        let references = self.resolve_table_references(&statement)?;
-
-        let mut provider = SessionContextProvider {
-            state: self,
-            tables: HashMap::with_capacity(references.len()),
-        };
-
-        for reference in references {
-            let resolved = self.resolve_table_ref(reference);
-            if let Entry::Vacant(v) = provider.tables.entry(resolved) {
-                let resolved = v.key();
-                if let Some(schema) = self.try_schema_for_ref(resolved)?
-                    && let Some(table) = schema.table(&resolved.table).await?
-                {
-                    v.insert(provider_as_source(table));
-                }
-            }
-        }
-
-        let query = SqlToRel::new_with_options(&provider, self.get_parser_options());
-        query.statement_to_plan(statement)
+        self.inner
+            .statement_planner
+            .plan_statement(statement, self)
+            .await
     }
 
     #[cfg(feature = "sql")]
@@ -825,6 +815,12 @@ impl SessionState {
             .relation_planners
             .insert(0, planner);
         Ok(())
+    }
+
+    /// Returns the [`StatementPlanner`] for this session
+    #[cfg(feature = "sql")]
+    pub fn statement_planner(&self) -> &Arc<dyn StatementPlanner> {
+        &self.inner.statement_planner
     }
 
     /// Returns the [`QueryPlanner`] for this session
@@ -1220,6 +1216,8 @@ pub struct SessionStateBuilder {
     sql_dialect: Option<Arc<dyn SqlParserDialect + Send + Sync>>,
     optimizer: Option<Optimizer>,
     physical_optimizers: Option<PhysicalOptimizer>,
+    #[cfg(feature = "sql")]
+    statement_planner: Option<Arc<dyn StatementPlanner>>,
     query_planner: Option<Arc<dyn QueryPlanner + Send + Sync>>,
     catalog_list: Option<Arc<dyn CatalogProviderList>>,
     table_functions: Option<HashMap<String, Arc<TableFunction>>>,
@@ -1284,6 +1282,8 @@ impl SessionStateBuilder {
             sql_dialect: None,
             optimizer: None,
             physical_optimizers: None,
+            #[cfg(feature = "sql")]
+            statement_planner: None,
             query_planner: None,
             catalog_list: None,
             table_functions: None,
@@ -1359,6 +1359,8 @@ impl SessionStateBuilder {
             sql_dialect: existing.sql_dialect,
             optimizer: Some(existing.optimizer),
             physical_optimizers: Some(existing.physical_optimizers),
+            #[cfg(feature = "sql")]
+            statement_planner: Some(existing.statement_planner),
             query_planner: Some(existing.query_planner),
             catalog_list: Some(existing.catalog_list),
             table_functions: Some(existing.table_functions),
@@ -1581,6 +1583,16 @@ impl SessionStateBuilder {
         let mut rules = self.physical_optimizer_rules.unwrap_or_default();
         rules.push(physical_optimizer_rule);
         self.physical_optimizer_rules = Some(rules);
+        self
+    }
+
+    /// Set the [`StatementPlanner`] that turns SQL statements into logical plans
+    #[cfg(feature = "sql")]
+    pub fn with_statement_planner(
+        mut self,
+        statement_planner: Arc<dyn StatementPlanner>,
+    ) -> Self {
+        self.statement_planner = Some(statement_planner);
         self
     }
 
@@ -1838,6 +1850,8 @@ impl SessionStateBuilder {
             sql_dialect,
             optimizer,
             physical_optimizers,
+            #[cfg(feature = "sql")]
+            statement_planner,
             query_planner,
             catalog_list,
             table_functions,
@@ -1881,6 +1895,9 @@ impl SessionStateBuilder {
             sql_dialect,
             optimizer: optimizer.unwrap_or_default(),
             physical_optimizers: physical_optimizers.unwrap_or_default(),
+            #[cfg(feature = "sql")]
+            statement_planner: statement_planner
+                .unwrap_or_else(|| Arc::new(DefaultStatementPlanner {})),
             query_planner: query_planner
                 .unwrap_or_else(|| Arc::new(DefaultQueryPlanner {})),
             catalog_list: catalog_list.unwrap_or_else(|| {
@@ -2099,6 +2116,12 @@ impl SessionStateBuilder {
         &mut self.physical_optimizers
     }
 
+    /// Returns the current statement_planner value
+    #[cfg(feature = "sql")]
+    pub fn statement_planner(&mut self) -> &mut Option<Arc<dyn StatementPlanner>> {
+        &mut self.statement_planner
+    }
+
     /// Returns the current query_planner value
     pub fn query_planner(&mut self) -> &mut Option<Arc<dyn QueryPlanner + Send + Sync>> {
         &mut self.query_planner
@@ -2235,6 +2258,8 @@ impl Debug for SessionStateBuilder {
         let ret = ret.field("type_planner", &self.type_planner);
         #[cfg(feature = "sql")]
         let ret = ret.field("sql_dialect", &self.sql_dialect);
+        #[cfg(feature = "sql")]
+        let ret = ret.field("statement_planner", &self.statement_planner);
         ret.field("query_planners", &self.query_planner)
             .field("analyzer_rules", &self.analyzer_rules)
             .field("analyzer", &self.analyzer)
@@ -2651,6 +2676,129 @@ impl From<&SessionState> for TaskContext {
     }
 }
 
+/// Turns a parsed SQL [`Statement`] into a [`LogicalPlan`].
+///
+/// This is the SQL counterpart of [`QueryPlanner`], which turns a
+/// [`LogicalPlan`] into an [`ExecutionPlan`]. Every SQL statement planned with a
+/// session goes through it, including those from [`SessionContext::sql`].
+///
+/// Implementations can plan statements that DataFusion does not support, or
+/// wrap another planner to observe each statement together with its plan or
+/// planning error, for example for auditing or lineage.
+///
+/// To wrap the planner of a session, take it from
+/// [`SessionState::statement_planner`] and call it from the new planner. Do not
+/// call [`SessionState::statement_to_plan`] there, since that calls the
+/// session's planner again and recurses until the stack overflows.
+///
+/// The planner is called once per statement, with the outermost one. `EXPLAIN`,
+/// `DESCRIBE` and `PREPARE` contain another statement, which the default planner
+/// plans itself. An implementation that adds a statement of its own has to
+/// handle these as well to support it inside them.
+///
+/// Statements that do not parse never reach the planner, and neither do
+/// expressions planned on their own, for example with
+/// [`SessionContext::parse_sql_expr`].
+///
+/// [`SessionContext::sql`]: crate::execution::context::SessionContext::sql
+/// [`SessionContext::parse_sql_expr`]: crate::execution::context::SessionContext::parse_sql_expr
+///
+/// # Example
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use async_trait::async_trait;
+/// # use datafusion::error::Result;
+/// # use datafusion::execution::session_state::{
+/// #     SessionState, SessionStateBuilder, StatementPlanner,
+/// # };
+/// # use datafusion::logical_expr::LogicalPlan;
+/// # use datafusion::prelude::SessionContext;
+/// # use datafusion::sql::parser::Statement;
+/// /// Prints every statement that cannot be planned
+/// #[derive(Debug)]
+/// struct LogFailures {
+///     inner: Arc<dyn StatementPlanner>,
+/// }
+///
+/// #[async_trait]
+/// impl StatementPlanner for LogFailures {
+///     async fn plan_statement(
+///         &self,
+///         statement: Statement,
+///         state: &SessionState,
+///     ) -> Result<LogicalPlan> {
+///         let sql = statement.to_string();
+///         let plan = self.inner.plan_statement(statement, state).await;
+///         if let Err(e) = &plan {
+///             println!("could not plan {sql}: {e}");
+///         }
+///         plan
+///     }
+/// }
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<()> {
+/// let state = SessionContext::new().state();
+/// let inner = Arc::clone(state.statement_planner());
+/// let state = SessionStateBuilder::new_from_existing(state)
+///     .with_statement_planner(Arc::new(LogFailures { inner }))
+///     .build();
+/// let ctx = SessionContext::new_with_state(state);
+///
+/// assert!(ctx.sql("SELECT missing_column").await.is_err());
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "sql")]
+#[async_trait]
+pub trait StatementPlanner: Any + Debug + Send + Sync {
+    /// Creates a [`LogicalPlan`] for `statement` using the tables, functions
+    /// and options of `state`
+    async fn plan_statement(
+        &self,
+        statement: Statement,
+        state: &SessionState,
+    ) -> datafusion_common::Result<LogicalPlan>;
+}
+
+/// The statement planner used if no user defined planner is provided
+#[cfg(feature = "sql")]
+#[derive(Debug)]
+struct DefaultStatementPlanner {}
+
+#[cfg(feature = "sql")]
+#[async_trait]
+impl StatementPlanner for DefaultStatementPlanner {
+    async fn plan_statement(
+        &self,
+        statement: Statement,
+        state: &SessionState,
+    ) -> datafusion_common::Result<LogicalPlan> {
+        let references = state.resolve_table_references(&statement)?;
+
+        let mut provider = SessionContextProvider {
+            state,
+            tables: HashMap::with_capacity(references.len()),
+        };
+
+        for reference in references {
+            let resolved = state.resolve_table_ref(reference);
+            if let Entry::Vacant(v) = provider.tables.entry(resolved) {
+                let resolved = v.key();
+                if let Some(schema) = state.try_schema_for_ref(resolved)?
+                    && let Some(table) = schema.table(&resolved.table).await?
+                {
+                    v.insert(provider_as_source(table));
+                }
+            }
+        }
+
+        let query = SqlToRel::new_with_options(&provider, state.get_parser_options());
+        query.statement_to_plan(statement)
+    }
+}
+
 /// The query planner used if no user defined planner is provided
 #[derive(Debug)]
 struct DefaultQueryPlanner {}
@@ -2720,6 +2868,8 @@ pub trait CacheFactory: Debug + Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::{SessionContextProvider, SessionStateBuilder};
+    #[cfg(feature = "sql")]
+    use super::{Statement, StatementPlanner};
     use crate::common::assert_contains;
     use crate::config::ConfigOptions;
     use crate::datasource::MemTable;
@@ -2733,6 +2883,8 @@ mod tests {
     use crate::sql::planner::ContextProvider;
     use arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
+    #[cfg(feature = "sql")]
+    use async_trait::async_trait;
     use datafusion_catalog::MemoryCatalogProviderList;
     use datafusion_common::config::Dialect;
     use datafusion_common::{DFSchema, ResolvedTableReference, Result, TableReference};
@@ -2740,6 +2892,8 @@ mod tests {
     use datafusion_expr::Expr;
     use datafusion_expr::HigherOrderUDF;
     use datafusion_expr::registry::FunctionRegistry;
+    #[cfg(feature = "sql")]
+    use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, lit};
     use datafusion_optimizer::Optimizer;
     use datafusion_optimizer::optimizer::OptimizerRule;
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
@@ -2747,6 +2901,8 @@ mod tests {
     use datafusion_sql::planner::{PlannerContext, SqlToRel};
     use std::collections::HashMap;
     use std::sync::Arc;
+    #[cfg(feature = "sql")]
+    use std::sync::Mutex;
 
     #[test]
     #[cfg(feature = "sql")]
@@ -2897,6 +3053,96 @@ mod tests {
         copied.create_logical_plan(EXCEPT_SQL).await?;
         let copied = SessionStateBuilder::from(state).build();
         copied.create_logical_plan(EXCEPT_SQL).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "sql")]
+    #[derive(Debug)]
+    struct TestStatementPlanner {
+        inner: Arc<dyn StatementPlanner>,
+        /// Each statement with whether it could be planned
+        seen: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[cfg(feature = "sql")]
+    #[async_trait]
+    impl StatementPlanner for TestStatementPlanner {
+        async fn plan_statement(
+            &self,
+            statement: Statement,
+            state: &SessionState,
+        ) -> Result<LogicalPlan> {
+            let sql = statement.to_string();
+            // DataFusion has no plan for `VACUUM`
+            let plan = if sql.starts_with("VACUUM") {
+                LogicalPlanBuilder::empty(true)
+                    .project(vec![lit("vacuumed")])?
+                    .build()
+            } else {
+                self.inner.plan_statement(statement, state).await
+            };
+            self.seen.lock().unwrap().push((sql, plan.is_ok()));
+            plan
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "sql")]
+    async fn test_custom_statement_planner() -> Result<()> {
+        let state = SessionStateBuilder::new().with_default_features().build();
+        assert!(state.create_logical_plan("VACUUM").await.is_err());
+
+        let planner = Arc::new(TestStatementPlanner {
+            inner: Arc::clone(state.statement_planner()),
+            seen: Mutex::default(),
+        });
+        let state = SessionStateBuilder::new_from_existing(state)
+            .with_statement_planner(Arc::clone(&planner) as _)
+            .build();
+        let ctx = SessionContext::new_with_state(state.clone());
+
+        ctx.sql("CREATE TABLE t AS SELECT 1 AS a").await?;
+        ctx.sql("SELECT a FROM t").await?.collect().await?;
+        assert!(ctx.sql("SELECT b FROM t").await.is_err());
+        // Does not parse, so the planner does not see it
+        assert!(ctx.sql("SELEC 1").await.is_err());
+        let batches = ctx.sql("VACUUM").await?.collect().await?;
+        assert_eq!(batches[0].num_rows(), 1);
+
+        // The planner gets the outer statement only, so the inner one is up to
+        // the default planner
+        ctx.sql("EXPLAIN SELECT a FROM t").await?;
+        assert!(ctx.sql("EXPLAIN VACUUM").await.is_err());
+        ctx.sql("PREPARE p AS SELECT a FROM t").await?;
+
+        // Copies of the state keep the planner
+        for copy in [
+            SessionStateBuilder::new_from_existing(state.clone()).build(),
+            SessionStateBuilder::from(state).build(),
+            ctx.clone().into_state_builder().build(),
+            ctx.enable_url_table().state(),
+        ] {
+            copy.create_logical_plan("SELECT 2").await?;
+        }
+
+        let seen = std::mem::take(&mut *planner.seen.lock().unwrap());
+        let seen: Vec<_> = seen.iter().map(|(sql, ok)| (sql.as_str(), *ok)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("CREATE TABLE t AS SELECT 1 AS a", true),
+                ("SELECT a FROM t", true),
+                ("SELECT b FROM t", false),
+                ("VACUUM", true),
+                ("EXPLAIN SELECT a FROM t", true),
+                ("EXPLAIN VACUUM", false),
+                ("PREPARE p AS SELECT a FROM t", true),
+                ("SELECT 2", true),
+                ("SELECT 2", true),
+                ("SELECT 2", true),
+                ("SELECT 2", true),
+            ]
+        );
         Ok(())
     }
 

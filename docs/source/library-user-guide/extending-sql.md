@@ -45,7 +45,7 @@ logical plan.
 
 ## Extension Points
 
-DataFusion provides three planner traits for extending SQL:
+DataFusion provides three planner traits for extending parts of a SQL statement:
 
 | Trait               | Purpose                                 | Registration Method                        |
 | ------------------- | --------------------------------------- | ------------------------------------------ |
@@ -57,6 +57,8 @@ DataFusion provides three planner traits for extending SQL:
 registered; they are invoked in reverse registration order (last registered wins).
 Return `Original(...)` to delegate to the next planner. Only one `TypePlanner`
 can be active at a time.
+
+To plan or observe whole statements, see [`StatementPlanner`](#statementplanner-whole-statements).
 
 ### ExprPlanner: Custom Expressions and Operators
 
@@ -344,6 +346,20 @@ async fn main() -> Result<()> {
 }
 ```
 
+## StatementPlanner: Whole Statements
+
+The traits above customize parts of a statement. To customize or observe how a
+whole statement becomes a `LogicalPlan`, use [`StatementPlanner`]. A session has
+one, set with `SessionStateBuilder::with_statement_planner()`. It is useful for:
+
+- Statements that the parser accepts but DataFusion does not plan
+- Recording each statement with its plan or planning error, for example for
+  auditing
+
+Most implementations wrap the session's existing planner, which they get from
+`SessionState::statement_planner()`, and call it for everything they do not
+handle themselves. See the [StatementPlanner API documentation] for an example.
+
 ## Complete Examples
 
 The DataFusion repository includes comprehensive examples demonstrating each
@@ -373,11 +389,12 @@ SELECT * FROM sales
 1. Use [`ExprPlanner`] for custom operators and expression handling
 2. Use [`TypePlanner` for custom SQL data types
 3. Use [`RelationPlanner`] for custom FROM clause syntax (TABLESAMPLE, PIVOT, etc.)
-4. Register planners via [`SessionContext`] or [`SessionStateBuilder`]
+4. Use [`StatementPlanner`] to plan or observe whole statements
+5. Register planners via [`SessionContext`] or [`SessionStateBuilder`]
 
 ## See Also
 
-- API Documentation: [`ExprPlanner`], [`TypePlanner`], [`RelationPlanner`]
+- API Documentation: [`ExprPlanner`], [`TypePlanner`], [`RelationPlanner`], [`StatementPlanner`]
 - [relation_planner examples] - Complete TABLESAMPLE, PIVOT/UNPIVOT implementations
 - [expr_planner test examples] - Custom operator examples
 - [Custom Expression Planning](functions/adding-udfs.md#custom-expression-planning) in the UDF guide
@@ -385,6 +402,7 @@ SELECT * FROM sales
 [`exprplanner`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/planner/trait.ExprPlanner.html
 [`typeplanner`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/planner/trait.TypePlanner.html
 [`relationplanner`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/planner/trait.RelationPlanner.html
+[`statementplanner`]: https://docs.rs/datafusion/latest/datafusion/execution/session_state/trait.StatementPlanner.html
 [`userdefinedlogicalnode`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/trait.UserDefinedLogicalNode.html
 [`executionplan`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/trait.ExecutionPlan.html
 [`sessioncontext`]: https://docs.rs/datafusion/latest/datafusion/execution/context/struct.SessionContext.html
@@ -392,6 +410,7 @@ SELECT * FROM sales
 [`relationplannercontext`]: https://docs.rs/datafusion/latest/datafusion/logical_expr/planner/trait.RelationPlannerContext.html
 [exprplanner api documentation]: https://docs.rs/datafusion/latest/datafusion/logical_expr/planner/trait.ExprPlanner.html
 [typeplanner api documentation]: https://docs.rs/datafusion/latest/datafusion/logical_expr/planner/trait.TypePlanner.html
+[statementplanner api documentation]: https://docs.rs/datafusion/latest/datafusion/execution/session_state/trait.StatementPlanner.html
 [relationplanner api documentation]: https://docs.rs/datafusion/latest/datafusion/logical_expr/planner/trait.RelationPlanner.html
 [expr_planner test examples]: https://github.com/apache/datafusion/blob/main/datafusion/core/tests/user_defined/expr_planner.rs
 [relation_planner examples]: https://github.com/apache/datafusion/tree/main/datafusion-examples/examples/relation_planner

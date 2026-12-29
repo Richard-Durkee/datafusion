@@ -210,6 +210,7 @@
 //! * declare and use user-defined functions ([`ScalarUDF`], and [`AggregateUDF`], [`WindowUDF`])
 //! * add custom plan rewrite passes ([`AnalyzerRule`], [`OptimizerRule`]  and [`PhysicalOptimizerRule`])
 //! * extend the planner to use user-defined logical and physical nodes ([`QueryPlanner`])
+//! * replace or wrap the planning of SQL statements ([`StatementPlanner`])
 //!
 //! You can find examples of each of them in the [datafusion-examples] directory.
 //!
@@ -220,6 +221,7 @@
 //! [`AggregateUDF`]: crate::logical_expr::AggregateUDF
 //! [`WindowUDF`]: crate::logical_expr::WindowUDF
 //! [`QueryPlanner`]: execution::context::QueryPlanner
+//! [`StatementPlanner`]: execution::session_state::StatementPlanner
 //! [`OptimizerRule`]: datafusion_optimizer::optimizer::OptimizerRule
 //! [`AnalyzerRule`]:  datafusion_optimizer::analyzer::AnalyzerRule
 //! [`PhysicalOptimizerRule`]: datafusion_physical_optimizer::PhysicalOptimizerRule
