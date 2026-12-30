@@ -659,6 +659,13 @@ impl SessionConfig {
         self.extensions.insert_arc(ext);
     }
 
+    /// Add all of `extensions`, replacing those of the same types.
+    ///
+    /// See [`with_extension`](Self::with_extension) for more on extensions.
+    pub fn merge_extensions(&mut self, extensions: &Extensions) {
+        self.extensions.merge(extensions);
+    }
+
     /// Get extension, if any for the specified type `T` exists.
     ///
     /// See [`with_extension`](Self::with_extension) on how to add attach extensions.

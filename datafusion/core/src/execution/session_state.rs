@@ -32,6 +32,8 @@ use datafusion_common::alias::AliasGenerator;
 use datafusion_common::config::Dialect;
 use datafusion_common::config::{ConfigExtension, ConfigOptions, TableOptions};
 use datafusion_common::display::{PlanType, StringifiedPlan, ToStringifiedPlan};
+#[cfg(feature = "sql")]
+use datafusion_common::extensions::Extensions;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{
     DFSchema, DataFusionError, ResolvedTableReference, TableReference, config_err,
@@ -696,12 +698,27 @@ impl SessionState {
 
     /// Convert an AST Statement into a LogicalPlan
     ///
-    /// This calls the session's [`StatementPlanner`].
+    /// This calls the session's [`StatementPlanner`] and drops the extensions it
+    /// returns. Use [`Self::plan_statement`] to keep them.
     #[cfg(feature = "sql")]
     pub async fn statement_to_plan(
         &self,
         statement: Statement,
     ) -> datafusion_common::Result<LogicalPlan> {
+        Ok(self.plan_statement(statement).await?.plan)
+    }
+
+    /// Convert an AST Statement into a [`PlannedStatement`] with the session's
+    /// [`StatementPlanner`]
+    ///
+    /// Run the result with [`SessionContext::execute_planned_statement`].
+    ///
+    /// [`SessionContext::execute_planned_statement`]: crate::execution::context::SessionContext::execute_planned_statement
+    #[cfg(feature = "sql")]
+    pub async fn plan_statement(
+        &self,
+        statement: Statement,
+    ) -> datafusion_common::Result<PlannedStatement> {
         self.inner
             .statement_planner
             .plan_statement(statement, self)
@@ -2688,8 +2705,12 @@ impl From<&SessionState> for TaskContext {
 ///
 /// To wrap the planner of a session, take it from
 /// [`SessionState::statement_planner`] and call it from the new planner. Do not
-/// call [`SessionState::statement_to_plan`] there, since that calls the
-/// session's planner again and recurses until the stack overflows.
+/// call [`SessionState::plan_statement`] or [`SessionState::statement_to_plan`]
+/// there, since they call the session's planner again and recurse until the
+/// stack overflows.
+///
+/// To pass something on to the [`QueryPlanner`], for example an ID that links a
+/// statement to its physical plan, add it to [`PlannedStatement::extensions`].
 ///
 /// The planner is called once per statement, with the outermost one. `EXPLAIN`,
 /// `DESCRIBE` and `PREPARE` contain another statement, which the default planner
@@ -2710,9 +2731,8 @@ impl From<&SessionState> for TaskContext {
 /// # use async_trait::async_trait;
 /// # use datafusion::error::Result;
 /// # use datafusion::execution::session_state::{
-/// #     SessionState, SessionStateBuilder, StatementPlanner,
+/// #     PlannedStatement, SessionState, SessionStateBuilder, StatementPlanner,
 /// # };
-/// # use datafusion::logical_expr::LogicalPlan;
 /// # use datafusion::prelude::SessionContext;
 /// # use datafusion::sql::parser::Statement;
 /// /// Prints every statement that cannot be planned
@@ -2727,13 +2747,13 @@ impl From<&SessionState> for TaskContext {
 ///         &self,
 ///         statement: Statement,
 ///         state: &SessionState,
-///     ) -> Result<LogicalPlan> {
+///     ) -> Result<PlannedStatement> {
 ///         let sql = statement.to_string();
-///         let plan = self.inner.plan_statement(statement, state).await;
-///         if let Err(e) = &plan {
+///         let planned = self.inner.plan_statement(statement, state).await;
+///         if let Err(e) = &planned {
 ///             println!("could not plan {sql}: {e}");
 ///         }
-///         plan
+///         planned
 ///     }
 /// }
 ///
@@ -2759,7 +2779,38 @@ pub trait StatementPlanner: Any + Debug + Send + Sync {
         &self,
         statement: Statement,
         state: &SessionState,
-    ) -> datafusion_common::Result<LogicalPlan>;
+    ) -> datafusion_common::Result<PlannedStatement>;
+}
+
+/// The result of a [`StatementPlanner`]
+///
+/// Use `plan.into()` to create one without extensions.
+#[cfg(feature = "sql")]
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PlannedStatement {
+    /// The plan of the statement
+    pub plan: LogicalPlan,
+    /// Values for this query only. [`SessionContext::sql`] adds them to the
+    /// [`SessionConfig`] that the query is planned and run with, where
+    /// [`SessionConfig::get_extension`] returns them. They replace extensions of
+    /// the same type that the session has. The session itself does not change.
+    ///
+    /// For `CREATE TABLE AS` they are set while its query runs. Statements that
+    /// run no query, such as `SET` or `CREATE VIEW`, do not use them.
+    ///
+    /// [`SessionContext::sql`]: crate::execution::context::SessionContext::sql
+    pub extensions: Extensions,
+}
+
+#[cfg(feature = "sql")]
+impl From<LogicalPlan> for PlannedStatement {
+    fn from(plan: LogicalPlan) -> Self {
+        Self {
+            plan,
+            extensions: Extensions::new(),
+        }
+    }
 }
 
 /// The statement planner used if no user defined planner is provided
@@ -2774,7 +2825,7 @@ impl StatementPlanner for DefaultStatementPlanner {
         &self,
         statement: Statement,
         state: &SessionState,
-    ) -> datafusion_common::Result<LogicalPlan> {
+    ) -> datafusion_common::Result<PlannedStatement> {
         let references = state.resolve_table_references(&statement)?;
 
         let mut provider = SessionContextProvider {
@@ -2795,7 +2846,7 @@ impl StatementPlanner for DefaultStatementPlanner {
         }
 
         let query = SqlToRel::new_with_options(&provider, state.get_parser_options());
-        query.statement_to_plan(statement)
+        Ok(query.statement_to_plan(statement)?.into())
     }
 }
 
@@ -2867,14 +2918,16 @@ pub trait CacheFactory: Debug + Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionContextProvider, SessionStateBuilder};
     #[cfg(feature = "sql")]
-    use super::{Statement, StatementPlanner};
+    use super::{DefaultQueryPlanner, PlannedStatement, Statement, StatementPlanner};
+    use super::{SessionContextProvider, SessionStateBuilder};
     use crate::common::assert_contains;
     use crate::config::ConfigOptions;
     use crate::datasource::MemTable;
     use crate::datasource::empty::EmptyTable;
     use crate::datasource::provider_as_source;
+    #[cfg(feature = "sql")]
+    use crate::execution::context::QueryPlanner;
     use crate::execution::context::SessionContext;
     use crate::execution::context::SessionState;
     use crate::logical_expr::planner::ExprPlanner;
@@ -3071,13 +3124,14 @@ mod tests {
             &self,
             statement: Statement,
             state: &SessionState,
-        ) -> Result<LogicalPlan> {
+        ) -> Result<PlannedStatement> {
             let sql = statement.to_string();
             // DataFusion has no plan for `VACUUM`
             let plan = if sql.starts_with("VACUUM") {
                 LogicalPlanBuilder::empty(true)
                     .project(vec![lit("vacuumed")])?
                     .build()
+                    .map(PlannedStatement::from)
             } else {
                 self.inner.plan_statement(statement, state).await
             };
@@ -3143,6 +3197,162 @@ mod tests {
                 ("SELECT 2", true),
             ]
         );
+        Ok(())
+    }
+
+    /// The SQL text of a query
+    #[cfg(feature = "sql")]
+    struct QueryText(String);
+
+    /// Attaches a [`QueryText`] to each statement
+    #[cfg(feature = "sql")]
+    #[derive(Debug)]
+    struct AttachText(Arc<dyn StatementPlanner>);
+
+    #[cfg(feature = "sql")]
+    #[async_trait]
+    impl StatementPlanner for AttachText {
+        async fn plan_statement(
+            &self,
+            statement: Statement,
+            state: &SessionState,
+        ) -> Result<PlannedStatement> {
+            let text = QueryText(statement.to_string());
+            let mut planned = self.0.plan_statement(statement, state).await?;
+            planned.extensions.insert(text);
+            Ok(planned)
+        }
+    }
+
+    /// Records the [`QueryText`] and root operator of each physical plan
+    #[cfg(feature = "sql")]
+    #[derive(Debug, Default)]
+    struct ReadText(Mutex<Vec<(Option<String>, String)>>);
+
+    #[cfg(feature = "sql")]
+    #[async_trait]
+    impl QueryPlanner for ReadText {
+        async fn create_physical_plan(
+            &self,
+            logical_plan: &LogicalPlan,
+            session: &dyn Session,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let plan = DefaultQueryPlanner {}
+                .create_physical_plan(logical_plan, session)
+                .await?;
+            let text = session.config().get_extension::<QueryText>();
+            let text = text.map(|text| text.0.clone());
+            let seen = (text, plan.name().to_string());
+            self.0.lock().unwrap().push(seen);
+            Ok(plan)
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "sql")]
+    async fn test_statement_planner_extensions() -> Result<()> {
+        let state = SessionStateBuilder::new().with_default_features().build();
+        let statement_planner = AttachText(Arc::clone(state.statement_planner()));
+        let query_planner = Arc::new(ReadText::default());
+        let state = SessionStateBuilder::new_from_existing(state)
+            .with_statement_planner(Arc::new(statement_planner))
+            .with_query_planner(Arc::clone(&query_planner) as _)
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        let seen = || std::mem::take(&mut *query_planner.0.lock().unwrap());
+
+        // `CREATE TABLE AS` plans its query before `sql` returns
+        for sql in [
+            "CREATE TABLE t AS VALUES (1), (2)",
+            "CREATE OR REPLACE TABLE t AS VALUES (3)",
+        ] {
+            ctx.sql(sql).await?;
+            assert_eq!(seen(), [(Some(sql.into()), "DataSourceExec".into())]);
+        }
+
+        // Each query keeps its own values, whatever the order they run in
+        let select = "SELECT column1 FROM t";
+        let explain = "EXPLAIN SELECT column1 FROM t";
+        let execute = "EXECUTE p(3)";
+        ctx.sql("PREPARE p AS SELECT * FROM t WHERE column1 = $1")
+            .await?;
+        let mut queries = vec![];
+        for sql in [select, explain, execute] {
+            queries.push(ctx.sql(sql).await?);
+        }
+        for query in queries.into_iter().rev() {
+            query.collect().await?;
+        }
+        assert_eq!(
+            seen(),
+            [
+                (Some(execute.into()), "FilterExec".into()),
+                (Some(explain.into()), "ExplainExec".into()),
+                (Some(select.into()), "DataSourceExec".into()),
+            ]
+        );
+
+        // The session is unchanged, and planning and running a statement in two
+        // steps keeps the values only with `plan_statement`
+        let state = ctx.state();
+        assert!(state.config().get_extension::<QueryText>().is_none());
+        let dialect = state.config().options().sql_parser.dialect;
+        let statement = state.sql_to_statement(select, &dialect)?;
+        let planned = state.plan_statement(statement.clone()).await?;
+        ctx.execute_planned_statement(planned)
+            .await?
+            .collect()
+            .await?;
+        let plan = state.statement_to_plan(statement).await?;
+        ctx.execute_logical_plan(plan).await?.collect().await?;
+        assert_eq!(
+            seen(),
+            [
+                (Some(select.into()), "DataSourceExec".into()),
+                (None, "DataSourceExec".into()),
+            ]
+        );
+
+        // Statements left to the `QueryPlanner` have them as well
+        let create_index = "CREATE INDEX i ON t(column1)";
+        let (state, _) = ctx.sql(create_index).await?.into_parts();
+        let text = state.config().get_extension::<QueryText>().unwrap();
+        assert_eq!(text.0, create_index);
+
+        // They replace a value of the session, and are there during execution
+        let session_text = Arc::new(QueryText("session".to_string()));
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .set_extension(session_text);
+        let insert = "INSERT INTO t VALUES (4)";
+        let query = ctx.sql(insert).await?;
+        let task_config = query.task_ctx().session_config().clone();
+        let text = task_config.get_extension::<QueryText>().unwrap();
+        assert_eq!(text.0, insert);
+        query.collect().await?;
+        assert_eq!(seen(), [(Some(insert.into()), "DataSinkExec".into())]);
+        let text = ctx.state().config().get_extension::<QueryText>().unwrap();
+        assert_eq!(text.0, "session");
+        Ok(())
+    }
+
+    /// Statements that change the session do so in place
+    #[tokio::test]
+    #[cfg(feature = "sql")]
+    async fn test_sql_does_not_copy_session_state() -> Result<()> {
+        let ctx = SessionContext::new();
+        let address = || Arc::as_ptr(&ctx.state_ref().read().inner);
+        let before = address();
+        for sql in [
+            "SET datafusion.execution.batch_size = 10",
+            "PREPARE p AS SELECT 1",
+            "DEALLOCATE p",
+            "RESET datafusion.execution.batch_size",
+        ] {
+            ctx.sql(sql).await?;
+            assert_eq!(address(), before, "{sql}");
+        }
         Ok(())
     }
 

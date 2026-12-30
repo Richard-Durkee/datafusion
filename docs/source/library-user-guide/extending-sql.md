@@ -360,6 +360,11 @@ Most implementations wrap the session's existing planner, which they get from
 `SessionState::statement_planner()`, and call it for everything they do not
 handle themselves. See the [StatementPlanner API documentation] for an example.
 
+The planner returns a `PlannedStatement`, which is the plan and optional
+extensions. Extensions are values for this query only. A custom `QueryPlanner`
+can read them from the session config, for example to match a physical plan with
+the statement it comes from.
+
 ## Complete Examples
 
 The DataFusion repository includes comprehensive examples demonstrating each

@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use super::options::ReadOptions;
 use crate::datasource::dynamic_file::DynamicListTableFactory;
+#[cfg(feature = "sql")]
+use crate::execution::session_state::PlannedStatement;
 use crate::execution::session_state::SessionStateBuilder;
 use crate::{
     catalog::listing_schema::ListingSchemaProvider,
@@ -55,6 +57,7 @@ use datafusion_catalog::{
 };
 use datafusion_catalog_listing::SchemaSource;
 use datafusion_common::config::{ConfigField, ConfigOptions};
+use datafusion_common::extensions::Extensions;
 use datafusion_common::metadata::ScalarAndMetadata;
 use datafusion_common::{
     DFSchema, DataFusionError, ParamValues, SchemaError, SchemaReference, TableReference,
@@ -655,10 +658,28 @@ impl SessionContext {
         sql: &str,
         options: SQLOptions,
     ) -> Result<DataFrame> {
-        let plan = self.state().create_logical_plan(sql).await?;
-        options.verify_plan(&plan)?;
+        // Drop the state before executing. While it is alive, a statement that
+        // changes the session, such as `SET`, has to copy the whole state.
+        let planned = {
+            let state = self.state();
+            let dialect = state.config().options().sql_parser.dialect;
+            let statement = state.sql_to_statement(sql, &dialect)?;
+            state.plan_statement(statement).await?
+        };
+        options.verify_plan(&planned.plan)?;
 
-        self.execute_logical_plan(plan).await
+        self.execute_plan(planned.plan, planned.extensions).await
+    }
+
+    /// Like [`Self::execute_logical_plan`] for the result of
+    /// [`SessionState::plan_statement`], including its extensions.
+    #[cfg(feature = "sql")]
+    pub async fn execute_planned_statement(
+        &self,
+        statement: PlannedStatement,
+    ) -> Result<DataFrame> {
+        self.execute_plan(statement.plan, statement.extensions)
+            .await
     }
 
     /// Creates logical expressions from SQL query text.
@@ -695,6 +716,24 @@ impl SessionContext {
     /// SQL, see [`Self::sql_with_options`] and
     /// [`SQLOptions::verify_plan`].
     pub async fn execute_logical_plan(&self, plan: LogicalPlan) -> Result<DataFrame> {
+        self.execute_plan(plan, Extensions::new()).await
+    }
+
+    /// Returns a copy of the session state for one query, with `extensions`
+    fn query_state(&self, extensions: &Extensions) -> SessionState {
+        let mut state = self.state();
+        // Changing the config copies the state, so only do it if needed
+        if !extensions.is_empty() {
+            state.config_mut().merge_extensions(extensions);
+        }
+        state
+    }
+
+    async fn execute_plan(
+        &self,
+        plan: LogicalPlan,
+        extensions: Extensions,
+    ) -> Result<DataFrame> {
         match plan {
             LogicalPlan::Ddl(ddl) => {
                 // Box async DDL handlers to avoid reserving space for all of their
@@ -707,7 +746,7 @@ impl SessionContext {
                             .await
                     }
                     DdlStatement::CreateMemoryTable(cmd) => {
-                        Box::pin(self.create_memory_table(cmd)).await
+                        Box::pin(self.create_memory_table(cmd, &extensions)).await
                     }
                     DdlStatement::CreateView(cmd) => {
                         Box::pin(self.create_view(cmd)).await
@@ -729,7 +768,10 @@ impl SessionContext {
                         Box::pin(self.create_function(*cmd)).await
                     }
                     DdlStatement::DropFunction(cmd) => self.drop_function(&cmd),
-                    ddl => Ok(DataFrame::new(self.state(), LogicalPlan::Ddl(ddl))),
+                    ddl => Ok(DataFrame::new(
+                        self.query_state(&extensions),
+                        LogicalPlan::Ddl(ddl),
+                    )),
                 }
             }
             // TODO what about the other statements (like TransactionStart and TransactionEnd)
@@ -773,7 +815,7 @@ impl SessionContext {
                 self.return_empty_dataframe()
             }
             LogicalPlan::Statement(Statement::Execute(execute)) => {
-                self.execute_prepared(execute)
+                self.execute_prepared(execute, &extensions)
             }
             LogicalPlan::Statement(Statement::Deallocate(deallocate)) => {
                 self.state
@@ -781,7 +823,7 @@ impl SessionContext {
                     .remove_prepared(deallocate.name.as_str())?;
                 self.return_empty_dataframe()
             }
-            plan => Ok(DataFrame::new(self.state(), plan)),
+            plan => Ok(DataFrame::new(self.query_state(&extensions), plan)),
         }
     }
 
@@ -876,7 +918,11 @@ impl SessionContext {
         }
     }
 
-    async fn create_memory_table(&self, cmd: CreateMemoryTable) -> Result<DataFrame> {
+    async fn create_memory_table(
+        &self,
+        cmd: CreateMemoryTable,
+        extensions: &Extensions,
+    ) -> Result<DataFrame> {
         let CreateMemoryTable {
             name,
             input,
@@ -888,7 +934,8 @@ impl SessionContext {
         } = cmd;
 
         let input = Arc::unwrap_or_clone(input);
-        let input = self.state().optimize(&input)?;
+        let state = self.query_state(extensions);
+        let input = state.optimize(&input)?;
 
         if temporary {
             return not_impl_err!("Temporary tables not supported");
@@ -901,7 +948,7 @@ impl SessionContext {
                 Self::ensure_unique_column_names(input.schema())?;
                 self.deregister_table(name.clone())?;
                 let schema = Arc::clone(input.schema().inner());
-                let physical = DataFrame::new(self.state(), input);
+                let physical = DataFrame::new(state, input);
 
                 let batches: Vec<_> = physical.collect_partitioned().await?;
                 let table = Arc::new(
@@ -920,7 +967,7 @@ impl SessionContext {
             (_, _, Err(_)) => {
                 Self::ensure_unique_column_names(input.schema())?;
                 let schema = Arc::clone(input.schema().inner());
-                let physical = DataFrame::new(self.state(), input);
+                let physical = DataFrame::new(state, input);
 
                 let batches: Vec<_> = physical.collect_partitioned().await?;
                 let table = Arc::new(
@@ -1642,7 +1689,11 @@ impl SessionContext {
         }
     }
 
-    fn execute_prepared(&self, execute: Execute) -> Result<DataFrame> {
+    fn execute_prepared(
+        &self,
+        execute: Execute,
+        extensions: &Extensions,
+    ) -> Result<DataFrame> {
         let Execute { name, parameters } = execute;
         let prepared = self.state.read().get_prepared(&name).ok_or_else(|| {
             exec_datafusion_err!("Prepared statement '{}' does not exist", name)
@@ -1692,7 +1743,7 @@ impl SessionContext {
             .as_ref()
             .clone()
             .replace_params_with_values(&params)?;
-        Ok(DataFrame::new(self.state(), plan))
+        Ok(DataFrame::new(self.query_state(extensions), plan))
     }
 
     /// Registers a variable provider within this context.
